@@ -1,0 +1,34 @@
+package collector
+
+import "time"
+
+type PortKey struct{ Device, UDie, Port int }
+type PortSnapshot struct {
+	Key              PortKey           `json:"key"`
+	Mode             int               `json:"mode"`
+	LinkStatus       string            `json:"link_status,omitempty"`
+	SpeedAbilityGbps int               `json:"speed_ability_gbps,omitempty"`
+	SpeedGbps        int               `json:"speed_gbps,omitempty"`
+	CapWidth         int               `json:"cap_width,omitempty"`
+	Width            int               `json:"width,omitempty"`
+	SpeedStatus      string            `json:"speed_status,omitempty"`
+	Counters         map[string]uint64 `json:"counters,omitempty"`
+	CounterDelta     map[string]uint64 `json:"counter_delta,omitempty"`
+}
+type HostPortSnapshot struct {
+	Name, State, PhysState, Rate, LinkLayer, Netdev string            `json:",omitempty"`
+	OperState                                       string            `json:"oper_state,omitempty"`
+	Counters                                        map[string]uint64 `json:"counters,omitempty"`
+}
+type CollectionState struct {
+	Success     bool      `json:"success"`
+	Error       string    `json:"error,omitempty"`
+	LastSuccess time.Time `json:"last_success,omitempty"`
+}
+type Snapshot struct {
+	Time       time.Time                  `json:"time"`
+	Stale      bool                       `json:"stale"`
+	Ports      []PortSnapshot             `json:"ports"`
+	HostPorts  []HostPortSnapshot         `json:"host_ports"`
+	Collection map[string]CollectionState `json:"collection"`
+}

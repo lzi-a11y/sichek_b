@@ -11,6 +11,8 @@ type Mock struct {
 	PowerByID       map[int]float32
 	HBMByID         map[int]HBMInfo
 	ECCByID         map[int]ECCInfo
+	PortsByID       map[int][]PortInfo
+	StatsByKey      map[string]PortPktStats
 }
 
 func (m *Mock) Init() error                { return nil }
@@ -36,9 +38,13 @@ func (m *Mock) HBM(id int) (HBMInfo, error) {
 func (m *Mock) ECC(id int) (ECCInfo, error) {
 	return m.ECCByID[id], m.Errors[fmt.Sprintf("ecc:%d", id)]
 }
-func (m *Mock) MultiUtil(int) (UtilizationInfo, error)           { return UtilizationInfo{}, nil }
-func (m *Mock) BootStatus(int) (uint32, error)                   { return 16, nil }
-func (m *Mock) PortList(int) ([]PortInfo, error)                 { return nil, nil }
-func (m *Mock) PortPktStats(int, int, int) (PortPktStats, error) { return PortPktStats{}, nil }
-func (m *Mock) DriverHealth() (uint32, error)                    { return 0, nil }
-func (m *Mock) Versions() (Versions, error)                      { return Versions{}, nil }
+func (m *Mock) MultiUtil(int) (UtilizationInfo, error) { return UtilizationInfo{}, nil }
+func (m *Mock) BootStatus(int) (uint32, error)         { return 16, nil }
+func (m *Mock) PortList(id int) ([]PortInfo, error) {
+	return append([]PortInfo(nil), m.PortsByID[id]...), nil
+}
+func (m *Mock) PortPktStats(id, udie, port int) (PortPktStats, error) {
+	return m.StatsByKey[fmt.Sprintf("%d/%d/%d", id, udie, port)], nil
+}
+func (m *Mock) DriverHealth() (uint32, error) { return 0, nil }
+func (m *Mock) Versions() (Versions, error)   { return Versions{}, nil }
