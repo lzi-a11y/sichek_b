@@ -130,14 +130,22 @@ func (d *ubnetFakeDCMI) statsCalls() int {
 	return d.stats
 }
 
-type ubnetFakeHCCN struct{ devCalls, speedCalls int }
+type ubnetFakeHCCN struct {
+	mu         sync.Mutex
+	devCalls   int
+	speedCalls int
+}
 
 func (f *ubnetFakeHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
+	f.mu.Lock()
 	f.devCalls++
+	f.mu.Unlock()
 	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
 }
 func (f *ubnetFakeHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
+	f.mu.Lock()
 	f.speedCalls++
+	f.mu.Unlock()
 	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
 }
 func (f *ubnetFakeHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
@@ -241,4 +249,35 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.statsCalls())
 	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
+}
+
+func TestUBLostReportsSingleCardPortListFailureEndToEnd(t *testing.T) {
+	d := &dcmi.Mock{
+		IDs:        []int{0, 1},
+		PortsByID:  map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}},
+		Errors:     map[string]error{"port_list:1": errors.New("port_list failed with DCMI code -1")},
+		StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 1}},
+	}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 0)
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	info, err := comp.LastInfo()
+	require.NoError(t, err)
+	snap, ok := info.(*collector.Snapshot)
+	require.True(t, ok)
+	require.True(t, snap.Collection["ports"].Success)
+	require.Len(t, snap.Devices, 2)
+	require.True(t, snap.Devices[0].PortListOK)
+	require.False(t, snap.Devices[1].PortListOK)
+	require.Contains(t, snap.Devices[1].Errors, "port_list: port_list failed with DCMI code -1")
+
+	lost := ubnetFindChecker(res, "ub_lost")
+	require.NotNil(t, lost)
+	require.Equal(t, consts.StatusAbnormal, lost.Status)
+	require.Equal(t, consts.LevelCritical, lost.Level)
+	require.Equal(t, "1", lost.Device)
+	require.Contains(t, lost.Detail, "port enumeration failed")
+	collect := ubnetFindChecker(res, "collect")
+	require.NotNil(t, collect)
+	require.Equal(t, consts.StatusNormal, collect.Status)
 }

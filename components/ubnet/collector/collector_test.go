@@ -297,3 +297,52 @@ func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, got.Stale)
 }
+
+func TestCollectorSingleCardPortListFailureRecordedOnDevice(t *testing.T) {
+	m := &dcmi.Mock{
+		IDs:       []int{0, 1},
+		PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}},
+		Errors:    map[string]error{"port_list:1": errors.New("port_list failed with DCMI code -1")},
+	}
+	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}, 10)
+	got, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.Collection["ports"].Success)
+	require.Len(t, got.Devices, 2)
+	require.True(t, got.Devices[0].PortListOK)
+	require.False(t, got.Devices[1].PortListOK)
+	require.Contains(t, got.Devices[1].Errors, "port_list: port_list failed with DCMI code -1")
+	require.Equal(t, 1, got.Devices[1].ID)
+}
+
+func TestCollectorCounterResetYieldsZeroDelta(t *testing.T) {
+	m := &dcmi.Mock{
+		IDs:                []int{0},
+		PortsByID:          map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}},
+		StatsCountersByKey: map[string]map[string]uint64{"0/1/0": {"crc_error_sum": 100}},
+	}
+	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 100}}
+	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	// Counters decreased: treated as a reset, delta must be 0.
+	m.StatsCountersByKey["0/1/0"] = map[string]uint64{"crc_error_sum": 7}
+	stats.values = map[string]uint64{"rx_crc_errors": 7}
+	reset, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), reset.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(0), reset.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(7), reset.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(0), reset.HostPorts[0].CounterDelta["rx_crc_errors"])
+
+	// Normal increase from the new baseline.
+	m.StatsCountersByKey["0/1/0"] = map[string]uint64{"crc_error_sum": 9}
+	stats.values = map[string]uint64{"rx_crc_errors": 9}
+	inc, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(9), inc.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(2), inc.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(9), inc.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(2), inc.HostPorts[0].CounterDelta["rx_crc_errors"])
+}

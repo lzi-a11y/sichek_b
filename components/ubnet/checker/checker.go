@@ -169,11 +169,20 @@ func (c *ubLostChecker) Check(_ context.Context, data any) (*common.CheckerResul
 	if c.spec.HRN5Count > 0 && len(s.HostPorts) < c.spec.HRN5Count {
 		raise(r, consts.LevelCritical, "node", fmt.Sprintf("expected %d hrn5 ports, found %d", c.spec.HRN5Count, len(s.HostPorts)))
 	}
-	if c.spec.PortsPerDevice > 0 {
-		for _, d := range s.Devices {
-			if d.PortListOK && d.PortCount != c.spec.PortsPerDevice {
-				raise(r, consts.LevelCritical, strconv.Itoa(d.ID), fmt.Sprintf("device %d has %d ports, expected %d", d.ID, d.PortCount, c.spec.PortsPerDevice))
+	for _, d := range s.Devices {
+		if !d.PortListOK {
+			detail := fmt.Sprintf("device %d port enumeration failed", d.ID)
+			for _, e := range d.Errors {
+				if strings.HasPrefix(e, "port_list:") {
+					detail += ": " + strings.TrimSpace(strings.TrimPrefix(e, "port_list:"))
+					break
+				}
 			}
+			raise(r, consts.LevelCritical, strconv.Itoa(d.ID), detail)
+			continue
+		}
+		if c.spec.PortsPerDevice > 0 && d.PortCount != c.spec.PortsPerDevice {
+			raise(r, consts.LevelCritical, strconv.Itoa(d.ID), fmt.Sprintf("device %d has %d ports, expected %d", d.ID, d.PortCount, c.spec.PortsPerDevice))
 		}
 	}
 	if c.spec.HRN5Count > 0 && len(s.Ports) == 0 {

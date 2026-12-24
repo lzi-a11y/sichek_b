@@ -49,10 +49,16 @@ func (m *Mock) MultiUtil(id int) (UtilizationInfo, error) {
 }
 func (m *Mock) BootStatus(int) (uint32, error) { return 16, nil }
 func (m *Mock) PortList(id int) ([]PortInfo, error) {
+	if err := m.Errors[fmt.Sprintf("port_list:%d", id)]; err != nil {
+		return nil, err
+	}
 	return append([]PortInfo(nil), m.PortsByID[id]...), nil
 }
 func (m *Mock) PortPktStats(id, udie, port int) (PortPktStats, error) {
 	key := fmt.Sprintf("%d/%d/%d", id, udie, port)
+	if err := m.Errors[fmt.Sprintf("port_pkt_stats:%s", key)]; err != nil {
+		return PortPktStats{}, err
+	}
 	stats := m.StatsByKey[key]
 	if counters, ok := m.StatsCountersByKey[key]; ok {
 		stats.Counters = counters
