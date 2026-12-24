@@ -30,6 +30,7 @@ import (
 	"github.com/scitix/sichek/components/ubnet/checker"
 	"github.com/scitix/sichek/components/ubnet/collector"
 	"github.com/scitix/sichek/components/ubnet/config"
+	ubmetrics "github.com/scitix/sichek/components/ubnet/metrics"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
 	"github.com/scitix/sichek/pkg/ascend/hccn"
@@ -392,12 +393,82 @@ func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
 		require.NoError(t, comp.Stop())
 	})
 	t.Run("flag list overrides cfg", func(t *testing.T) {
-		comp, err := newComponent("", "", []string{"ub_pfc"})
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ubnet:\n  cache_size: 3\n  ignored_checkers: [ub_pfc, ub_nic]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", []string{"ub_errors"})
 		require.NoError(t, err)
+		require.Len(t, comp.cacheBuffer, 3, "the cfg file was loaded")
+		names := make([]string, 0, len(comp.checkers))
 		for _, chk := range comp.checkers {
-			require.NotEqual(t, "ub_pfc", chk.Name())
+			names = append(names, chk.Name())
 		}
-		require.Len(t, comp.checkers, 6)
+		require.NotContains(t, names, "ub_errors", "the flag list wins")
+		require.Contains(t, names, "ub_pfc", "the cfg list must not be applied alongside the flag list")
+		require.Contains(t, names, "ub_nic")
+		require.Len(t, names, 6)
 		require.NoError(t, comp.Stop())
 	})
+	t.Run("empty flag list uses the cfg list", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ubnet:\n  ignored_checkers: [ub_pfc]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", nil)
+		require.NoError(t, err)
+		names := make([]string, 0, len(comp.checkers))
+		for _, chk := range comp.checkers {
+			names = append(names, chk.Name())
+		}
+		require.NotContains(t, names, "ub_pfc")
+		require.Contains(t, names, "ub_nic")
+		require.NoError(t, comp.Stop())
+	})
+}
+
+func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 0)
+	// ApplyDefaults turns EnableMetrics back on for a nil/partial section, so
+	// the component needs a metrics instance: nothing else in this package
+	// exports ubnet metrics, so the registration happens once.
+	comp.metrics = ubmetrics.New()
+	comp.started.Store(true)
+	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameUbnet, time.Second, comp.HealthCheck)
+	defer comp.Stop()
+
+	// A config with a nil Ubnet section must not leave a nil section behind:
+	// HealthCheck dereferences cfg.Ubnet.OneShotDeltaWindow / EnableMetrics.
+	require.NotPanics(t, func() {
+		require.NoError(t, comp.Update(&config.UbnetUserConfig{}))
+	})
+	var res *common.Result
+	var err error
+	require.NotPanics(t, func() {
+		res, err = comp.HealthCheck(context.Background())
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, consts.ComponentNameUbnet, res.Item)
+	require.NotPanics(t, func() {
+		require.Equal(t, 30*time.Second, comp.GetTimeout())
+	})
+	comp.cfgMutex.RLock()
+	require.NotNil(t, comp.cfg.Ubnet)
+	require.Len(t, comp.checkers, 7)
+	comp.cfgMutex.RUnlock()
+
+	// GetTimeout keeps a nil section safe even if one reaches the component.
+	comp.cfgMutex.Lock()
+	comp.cfg = &config.UbnetUserConfig{}
+	comp.cfgMutex.Unlock()
+	require.NotPanics(t, func() {
+		require.Equal(t, consts.UbnetCmdTimeout, comp.GetTimeout())
+	})
+
+	// An Update with an explicit ignored_checkers list still rebuilds checkers.
+	require.NoError(t, comp.Update(&config.UbnetUserConfig{Ubnet: &config.UbnetConfig{IgnoredCheckers: []string{"ub_pfc"}}}))
+	comp.cfgMutex.RLock()
+	defer comp.cfgMutex.RUnlock()
+	require.Len(t, comp.checkers, 6)
+	for _, chk := range comp.checkers {
+		require.NotEqual(t, "ub_pfc", chk.Name())
+	}
 }

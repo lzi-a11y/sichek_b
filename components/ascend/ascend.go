@@ -213,7 +213,7 @@ func (c *component) GetTimeout() time.Duration {
 	c.cfgMutex.RLock()
 	cfg := c.cfg
 	c.cfgMutex.RUnlock()
-	if cfg.Ascend.QueryInterval.Duration > 0 {
+	if cfg != nil && cfg.Ascend != nil && cfg.Ascend.QueryInterval.Duration > 0 {
 		return cfg.Ascend.QueryInterval.Duration
 	}
 	return consts.CmdTimeout
@@ -223,6 +223,10 @@ func (c *component) Update(cfg common.ComponentUserConfig) error {
 	if !ok {
 		return fmt.Errorf("update wrong config type for ascend")
 	}
+	// Fill a nil section and normalise zero intervals before swapping: a
+	// caller passing &AscendUserConfig{} must not leave cfg.Ascend nil, which
+	// HealthCheck and GetTimeout dereference.
+	v.ApplyDefaults()
 	var ignored []string
 	if v.Ascend != nil {
 		ignored = v.Ascend.IgnoredCheckers

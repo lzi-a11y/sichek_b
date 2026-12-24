@@ -29,6 +29,7 @@ import (
 	"github.com/scitix/sichek/components/ascend/checker"
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
+	ascmetrics "github.com/scitix/sichek/components/ascend/metrics"
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
@@ -189,9 +190,9 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 func TestPrintInfoWithoutSnapshotPrintsCheckerReason(t *testing.T) {
 	comp := &component{}
 	res := collectionFailedResult(errors.New("open dcmi: libdcmi.so not found"))
-	pass := comp.PrintInfo(nil, res, true)
+	var pass bool
+	out := captureStdout(t, func() { pass = comp.PrintInfo(nil, res, true) })
 	require.False(t, pass)
-	out := captureStdout(t, func() { comp.PrintInfo(nil, res, true) })
 	require.Contains(t, out, "NPUCollectionFailed")
 	require.Contains(t, out, "open dcmi: libdcmi.so not found")
 }
@@ -227,6 +228,9 @@ func captureStdout(t *testing.T, fn func()) string {
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 	os.Stdout = w
+	// Restore os.Stdout even if fn panics, so the pipe does not leak into
+	// later tests in this binary.
+	defer func() { os.Stdout = old }()
 	done := make(chan string)
 	go func() {
 		data, _ := io.ReadAll(r)
@@ -234,7 +238,6 @@ func captureStdout(t *testing.T, fn func()) string {
 	}()
 	fn()
 	_ = w.Close()
-	os.Stdout = old
 	return <-done
 }
 
@@ -255,12 +258,32 @@ func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
 		require.NoError(t, comp.Stop())
 	})
 	t.Run("flag list overrides cfg", func(t *testing.T) {
-		comp, err := newComponent("", "", []string{"fault_code"})
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ascend:\n  cache_size: 3\n  ignored_checkers: [hbm_ecc, boot]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", []string{"fault_code"})
 		require.NoError(t, err)
+		require.Len(t, comp.cacheBuffer, 3, "the cfg file was loaded")
+		names := make([]string, 0, len(comp.checkers))
 		for _, chk := range comp.checkers {
-			require.NotEqual(t, "fault_code", chk.Name())
+			names = append(names, chk.Name())
 		}
-		require.Len(t, comp.checkers, 7)
+		require.NotContains(t, names, "fault_code", "the flag list wins")
+		require.Contains(t, names, "hbm_ecc", "the cfg list must not be applied alongside the flag list")
+		require.Contains(t, names, "boot")
+		require.Len(t, names, 7)
+		require.NoError(t, comp.Stop())
+	})
+	t.Run("empty flag list uses the cfg list", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ascend:\n  ignored_checkers: [hbm_ecc]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", nil)
+		require.NoError(t, err)
+		names := make([]string, 0, len(comp.checkers))
+		for _, chk := range comp.checkers {
+			names = append(names, chk.Name())
+		}
+		require.NotContains(t, names, "hbm_ecc")
+		require.Contains(t, names, "boot")
 		require.NoError(t, comp.Stop())
 	})
 }
@@ -297,6 +320,56 @@ func TestUpdateRebuildsCheckersAndIsRaceFree(t *testing.T) {
 	comp.cfgMutex.RUnlock()
 	require.Len(t, checkers, 8)
 	require.NoError(t, comp.Update(&config.AscendUserConfig{Ascend: &config.AscendConfig{Enable: true, EnableMetrics: false, IgnoredCheckers: []string{"hbm_ecc"}}}))
+	comp.cfgMutex.RLock()
+	defer comp.cfgMutex.RUnlock()
+	require.Len(t, comp.checkers, 7)
+	for _, chk := range comp.checkers {
+		require.NotEqual(t, "hbm_ecc", chk.Name())
+	}
+}
+
+func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 0)
+	// ApplyDefaults turns EnableMetrics back on for a nil/partial section, so
+	// the component needs a metrics instance: nothing else in this package
+	// exports ascend metrics, so the registration happens once.
+	comp.metrics = ascmetrics.New()
+	comp.started.Store(true)
+	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameAscend, time.Second, comp.HealthCheck)
+	defer comp.Stop()
+
+	// A config with a nil Ascend section must not leave a nil section behind:
+	// HealthCheck dereferences cfg.Ascend.OneShotDeltaWindow / EnableMetrics.
+	require.NotPanics(t, func() {
+		require.NoError(t, comp.Update(&config.AscendUserConfig{}))
+	})
+	var res *common.Result
+	var err error
+	require.NotPanics(t, func() {
+		res, err = comp.HealthCheck(context.Background())
+	})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, consts.ComponentNameAscend, res.Item)
+	require.NotPanics(t, func() {
+		require.Equal(t, 30*time.Second, comp.GetTimeout())
+	})
+	comp.cfgMutex.RLock()
+	require.NotNil(t, comp.cfg.Ascend)
+	require.Len(t, comp.checkers, 8)
+	comp.cfgMutex.RUnlock()
+
+	// GetTimeout keeps a nil section safe even if one reaches the component.
+	comp.cfgMutex.Lock()
+	comp.cfg = &config.AscendUserConfig{}
+	comp.cfgMutex.Unlock()
+	require.NotPanics(t, func() {
+		require.Equal(t, consts.CmdTimeout, comp.GetTimeout())
+	})
+
+	// An Update with an explicit ignored_checkers list still rebuilds checkers.
+	require.NoError(t, comp.Update(&config.AscendUserConfig{Ascend: &config.AscendConfig{IgnoredCheckers: []string{"hbm_ecc"}}}))
 	comp.cfgMutex.RLock()
 	defer comp.cfgMutex.RUnlock()
 	require.Len(t, comp.checkers, 7)

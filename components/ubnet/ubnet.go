@@ -228,7 +228,7 @@ func (c *component) GetTimeout() time.Duration {
 	c.cfgMutex.RLock()
 	cfg := c.cfg
 	c.cfgMutex.RUnlock()
-	if cfg.Ubnet.QueryInterval.Duration > 0 {
+	if cfg != nil && cfg.Ubnet != nil && cfg.Ubnet.QueryInterval.Duration > 0 {
 		return cfg.Ubnet.QueryInterval.Duration
 	}
 	return consts.UbnetCmdTimeout
@@ -238,6 +238,10 @@ func (c *component) Update(cfg common.ComponentUserConfig) error {
 	if !ok {
 		return fmt.Errorf("update wrong config type for ubnet")
 	}
+	// Fill a nil section and normalise zero intervals before swapping: a
+	// caller passing &UbnetUserConfig{} must not leave cfg.Ubnet nil, which
+	// HealthCheck and GetTimeout dereference.
+	v.ApplyDefaults()
 	var ignored []string
 	if v.Ubnet != nil {
 		ignored = v.Ubnet.IgnoredCheckers

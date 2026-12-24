@@ -164,8 +164,8 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	devicePorts := make([][]PortSnapshot, len(ids))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	speedSuccess := true
-	speedAttempted := false
+	speedAttempted := 0
+	speedFailed := 0
 	statsFailed := 0
 	for i, id := range ids {
 		wg.Add(1)
@@ -221,9 +221,9 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 				if c.round%c.slowEvery == 0 {
 					speed, err := c.hccn.Speed(ctx, id, p.UDie, p.Port)
 					mu.Lock()
-					speedAttempted = true
+					speedAttempted++
 					if err != nil {
-						speedSuccess = false
+						speedFailed++
 					}
 					mu.Unlock()
 					if err == nil {
@@ -252,8 +252,15 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	} else {
 		out.Collection["counters"] = CollectionState{Success: true, LastSuccess: time.Now()}
 	}
-	if speedAttempted {
-		out.Collection["speed"] = CollectionState{Success: speedSuccess, LastSuccess: time.Now()}
+	// Same all-fail rule as ports/link/counters/nic (spec §6.2: collect flags
+	// hccn_tool only when it cannot run or every call failed); a single port's
+	// flake keeps the source successful and that port's speed stays unknown.
+	if speedAttempted > 0 {
+		if speedFailed >= speedAttempted {
+			out.Collection["speed"] = CollectionState{Error: fmt.Sprintf("speed read failed on %d/%d ports", speedFailed, speedAttempted)}
+		} else {
+			out.Collection["speed"] = CollectionState{Success: true, LastSuccess: time.Now()}
+		}
 	}
 	return out, nil
 }

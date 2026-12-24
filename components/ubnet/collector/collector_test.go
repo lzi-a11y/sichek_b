@@ -446,15 +446,20 @@ func (p *perNetdevStats) Stats(_ context.Context, netdev string) (map[string]uin
 	return map[string]uint64{}, nil
 }
 
-// speedHCCN is a fake hccn runner whose speed sweep can be made to fail.
+// speedHCCN is a fake hccn runner whose speed sweep can be made to fail as a
+// whole (err) or on selected ports (portErr, keyed by device/udie/port).
 type speedHCCN struct {
-	err error
+	err     error
+	portErr map[[3]int]error
 }
 
 func (f *speedHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
 	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
 }
 func (f *speedHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
+	if err, ok := f.portErr[[3]int{id, udie, port}]; ok && err != nil {
+		return hccn.SpeedInfo{}, err
+	}
 	if f.err != nil {
 		return hccn.SpeedInfo{}, f.err
 	}
@@ -615,17 +620,60 @@ func TestSpeedStateCarriedForwardAcrossNonSlowRounds(t *testing.T) {
 	r3, err := c.Collect(context.Background()) // slow round, sweep fails
 	require.NoError(t, err)
 	require.False(t, r3.Collection["speed"].Success)
+	require.Equal(t, "speed read failed on 1/1 ports", r3.Collection["speed"].Error)
 
 	r4, err := c.Collect(context.Background()) // non-slow round: failure stays until the next sweep
 	require.NoError(t, err)
 	require.False(t, r4.Collection["speed"].Success)
 	require.Equal(t, r3.Collection["speed"], r4.Collection["speed"])
+	require.Equal(t, "speed read failed on 1/1 ports", r4.Collection["speed"].Error)
 
 	runner.err = nil
 	r5, err := c.Collect(context.Background()) // slow round, sweep succeeds again
 	require.NoError(t, err)
 	require.True(t, r5.Collection["speed"].Success)
 	require.False(t, r4.Collection["speed"].LastSuccess.After(r5.Collection["speed"].LastSuccess))
+}
+
+func TestSpeedSourceFollowsAllFailRule(t *testing.T) {
+	t.Run("all ports fail", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0, 1}, PortsByID: map[int][]dcmi.PortInfo{
+			0: {{Mode: 0, UDie: 1, Port: 0}, {Mode: 0, UDie: 1, Port: 1}},
+			1: {{Mode: 0, UDie: 1, Port: 0}},
+		}}
+		runner := &speedHCCN{err: errors.New("hccn_tool failed")}
+		got, err := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["speed"].Success)
+		require.Equal(t, "speed read failed on 3/3 ports", got.Collection["speed"].Error)
+		for _, p := range got.Ports {
+			require.Equal(t, 0, p.SpeedGbps)
+		}
+	})
+	t.Run("one of several fails stays success", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0, 1}, PortsByID: map[int][]dcmi.PortInfo{
+			0: {{Mode: 0, UDie: 1, Port: 0}, {Mode: 0, UDie: 1, Port: 1}},
+			1: {{Mode: 0, UDie: 1, Port: 0}},
+		}}
+		runner := &speedHCCN{portErr: map[[3]int]error{{0, 1, 1}: errors.New("hccn_tool flake")}}
+		got, err := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["speed"].Success)
+		require.Empty(t, got.Collection["speed"].Error)
+		require.False(t, got.Collection["speed"].LastSuccess.IsZero())
+		// Only the failed port lacks its speed; the others keep theirs.
+		speeds := map[PortKey]int{}
+		for _, p := range got.Ports {
+			speeds[p.Key] = p.SpeedGbps
+		}
+		require.Equal(t, map[PortKey]int{{0, 1, 0}: 400, {0, 1, 1}: 0, {1, 1, 0}: 400}, speeds)
+	})
+	t.Run("no ports attempted leaves no speed key", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 2, UDie: 1, Port: 8}}}}
+		got, err := New(m, &speedHCCN{err: errors.New("would fail")}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.NotContains(t, got.Collection, "speed")
+	})
 }
 
 // judgedNICFields mirrors nicErrorFields in components/ubnet/checker (kept in
