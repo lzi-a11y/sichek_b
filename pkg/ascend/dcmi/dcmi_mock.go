@@ -1,18 +1,22 @@
 package dcmi
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 type Mock struct {
-	Errors          map[string]error
-	IDs             []int
-	HealthByID      map[int]uint32
-	ErrorsByID      map[int][]uint64
-	TemperatureByID map[int]int
-	PowerByID       map[int]float32
-	HBMByID         map[int]HBMInfo
-	ECCByID         map[int]ECCInfo
-	PortsByID       map[int][]PortInfo
-	StatsByKey      map[string]PortPktStats
+	Errors                map[string]error
+	IDs                   []int
+	HealthByID            map[int]uint32
+	ErrorsByID            map[int][]uint64
+	TemperatureByID       map[int]int
+	PowerByID             map[int]float32
+	HBMByID               map[int]HBMInfo
+	ECCByID               map[int]ECCInfo
+	PortsByID             map[int][]PortInfo
+	ComponentVersionsByID map[int]string
+	StatsByKey            map[string]PortPktStats
 }
 
 func (m *Mock) Init() error                { return nil }
@@ -48,3 +52,7 @@ func (m *Mock) PortPktStats(id, udie, port int) (PortPktStats, error) {
 }
 func (m *Mock) DriverHealth() (uint32, error) { return 0, nil }
 func (m *Mock) Versions() (Versions, error)   { return Versions{}, nil }
+func (m *Mock) ComponentVersion(id, typ int) (string, error) {
+	v := strings.TrimSpace(strings.TrimRight(m.ComponentVersionsByID[id], "\x00"))
+	return v, m.Errors[fmt.Sprintf("component_version:%d", id)]
+}

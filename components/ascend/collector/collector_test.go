@@ -46,3 +46,95 @@ func TestCollectorMarksFieldErrorWithoutReusingValue(t *testing.T) {
 type fakeSysfs struct{ count int }
 
 func (f fakeSysfs) DavinciCount() int { return f.count }
+
+func TestHealthCollectionFailsOnlyWhenAllDevicesFail(t *testing.T) {
+	t.Run("all devices fail", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0, 1}, HealthByID: map[int]uint32{}, Errors: map[string]error{"health:0": errors.New("boom"), "health:1": errors.New("boom")}}
+		got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["health"].Success)
+		require.Equal(t, "health read failed on 2/2 devices", got.Collection["health"].Error)
+		require.True(t, got.Collection["inventory"].Success)
+		require.True(t, got.Collection["fault"].Success)
+		require.True(t, got.Collection["ecc"].Success)
+		require.True(t, got.Collection["telemetry"].Success)
+	})
+	t.Run("one device fails stays success", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0, 1}, HealthByID: map[int]uint32{0: 0, 1: 0}, Errors: map[string]error{"health:1": errors.New("boom")}}
+		got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["health"].Success)
+		require.True(t, got.Devices[0].HealthOK)
+		require.False(t, got.Devices[1].HealthOK)
+		require.Len(t, got.Devices[1].Errors, 1)
+	})
+}
+
+func TestVersionErrorsDoNotEnterCollection(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, Errors: map[string]error{"component_version:0": errors.New("imu unavailable")}}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 1}).Collect(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, got.Firmware)
+	require.Len(t, got.VersionErrors, 1)
+	require.Equal(t, "firmware_version", got.VersionErrors[0].Field)
+	require.NotContains(t, got.Collection, "firmware")
+	require.NotContains(t, got.Collection, "versions")
+}
+
+func TestVersionCollectionSuccessful(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ComponentVersionsByID: map[int]string{0: "9.2.0.105.200\x00"}}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 1}).Collect(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, got.Firmware)
+	require.Equal(t, "9.2.0.105.200", *got.Firmware)
+	require.Empty(t, got.VersionErrors)
+}
+
+func TestHealthMinus8012AddsNoReadyFaultCode(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, Errors: map[string]error{"health:0": &dcmi.Error{Op: "health", Code: -8012}}}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 1}).Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.Devices[0].HealthOK)
+	require.Len(t, got.Devices[0].FaultCodes, 1)
+	require.Equal(t, uint64(0x40F84E00), got.Devices[0].FaultCodes[0].Code)
+	require.Len(t, got.Devices[0].Errors, 1)
+}
+
+func TestCollectorStaleRoundsCountedOnReturnedSnapshot(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}
+	c := New(m, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, first.Stale)
+	require.Equal(t, 0, first.StaleRounds)
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	stale, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, stale.Stale)
+	require.Equal(t, 1, stale.StaleRounds)
+}
+
+func TestECCDeltaBaselineGrowthAndReset(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalSingleBit: 5, TotalDoubleBit: 1}}}
+	c := New(m, nil, &config.AscendSpec{DeviceCount: 1})
+	got, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, got.ECCDelta, 1)
+	require.True(t, got.ECCDelta[0].Baseline)
+
+	m.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalSingleBit: 8, TotalDoubleBit: 3, DoubleBitIsolatedPages: 1}
+	got, err = c.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.ECCDelta[0].Baseline)
+	require.EqualValues(t, 3, got.ECCDelta[0].TotalSingleBitDelta)
+	require.EqualValues(t, 2, got.ECCDelta[0].TotalDoubleBitDelta)
+	require.EqualValues(t, 1, got.ECCDelta[0].DoubleBitIsolatedPagesDelta)
+
+	// Counter reset re-baselines instead of reporting a negative delta.
+	m.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalSingleBit: 0, TotalDoubleBit: 0}
+	got, err = c.Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.ECCDelta[0].Baseline)
+}

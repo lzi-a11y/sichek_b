@@ -48,8 +48,12 @@ type Interface interface {
 	PortPktStats(int, int, int) (PortPktStats, error)
 	DriverHealth() (uint32, error)
 	Versions() (Versions, error)
+	ComponentVersion(dev int, typ int) (string, error)
 	Close()
 }
+
+// ComponentTypeIMU is the DCMI component type for the in-band management unit.
+const ComponentTypeIMU = 8
 
 type Dynamic struct{ path string }
 type HBMInfo struct {
@@ -174,6 +178,10 @@ func (d *Dynamic) PortPktStats(id, udie, port int) (PortPktStats, error) {
 func (d *Dynamic) DriverHealth() (uint32, error) {
 	v, rc := cDriverHealth()
 	return v, wrap("driver_health", rc)
+}
+func (d *Dynamic) ComponentVersion(id, typ int) (string, error) {
+	v, rc := cComponentVersion(id, typ)
+	return strings.TrimSpace(strings.TrimRight(v, "\x00")), wrap("component_version", rc)
 }
 func (d *Dynamic) Versions() (Versions, error) {
 	v, rc1, rc2 := cVersions()

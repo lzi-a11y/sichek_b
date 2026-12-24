@@ -21,6 +21,7 @@ type FaultCode struct {
 type DeviceSnapshot struct {
 	ID          int          `json:"id"`
 	Health      uint32       `json:"health"`
+	HealthOK    bool         `json:"health_ok"`
 	Temperature *int         `json:"temperature_celsius,omitempty"`
 	Power       *float32     `json:"power_watts,omitempty"`
 	Voltage     *float32     `json:"voltage_volts,omitempty"`
@@ -45,13 +46,29 @@ type dcmiECC struct {
 	SingleBitIsolatedPages uint32 `json:"single_bit_isolated_pages"`
 	DoubleBitIsolatedPages uint32 `json:"double_bit_isolated_pages"`
 }
+
+// ECCDelta records the change in HBM ECC counters for one device since the
+// previous collection round. Baseline is true on the first sample for a device.
+type ECCDelta struct {
+	Device                      int   `json:"device"`
+	TotalSingleBitDelta         int64 `json:"total_single_bit_delta"`
+	TotalDoubleBitDelta         int64 `json:"total_double_bit_delta"`
+	DoubleBitIsolatedPagesDelta int64 `json:"double_bit_isolated_pages_delta"`
+	Baseline                    bool  `json:"baseline"`
+}
 type Snapshot struct {
 	Time               time.Time                  `json:"time"`
 	Stale              bool                       `json:"stale"`
+	StaleRounds        int                        `json:"stale_rounds"`
 	DeviceCount        int                        `json:"device_count"`
 	ExpectedCount      int                        `json:"device_count_expected"`
 	DeviceLostEvidence bool                       `json:"device_lost_evidence"`
+	Firmware           *string                    `json:"firmware_version,omitempty"`
+	DriverVersion      string                     `json:"driver_version,omitempty"`
+	DCMIVersion        string                     `json:"dcmi_version,omitempty"`
 	Devices            []DeviceSnapshot           `json:"devices"`
+	ECCDelta           []ECCDelta                 `json:"ecc_delta,omitempty"`
+	VersionErrors      []FieldError               `json:"version_errors,omitempty"`
 	Collection         map[string]CollectionState `json:"collection"`
 }
 

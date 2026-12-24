@@ -32,6 +32,7 @@ type component struct {
 	checkers    []common.Checker
 	metrics     *ascmetrics.Metrics
 	dcmi        dcmi.Interface
+	initErr     error
 	cacheMtx    sync.RWMutex
 	cacheBuffer []*common.Result
 	cacheInfo   []common.Info
@@ -60,36 +61,73 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 	if err != nil {
 		return nil, err
 	}
-	d, err := dcmi.Open("")
-	if err != nil {
-		return nil, err
-	}
-	if err = d.Init(); err != nil {
-		d.Close()
-		return nil, err
-	}
 	checks := checker.NewCheckers(spec)
 	ctx, cancel := context.WithCancel(context.Background())
-	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, collector: collector.New(d, sysfs.NewReader(""), spec), checkers: checks, metrics: ascmetrics.New(), dcmi: d, cacheBuffer: make([]*common.Result, cfg.Ascend.CacheSize), cacheInfo: make([]common.Info, cfg.Ascend.CacheSize)}
+	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ascmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ascend.CacheSize), cacheInfo: make([]common.Info, cfg.Ascend.CacheSize)}
+	// A missing or broken DCMI library must not prevent constructing the
+	// component: HealthCheck reports it as a Critical collection result so CLI
+	// prints FAIL and the daemon publishes a result instead of going silent.
+	d, err := dcmi.Open("")
+	if err != nil {
+		comp.initErr = fmt.Errorf("open dcmi: %w", err)
+	} else if err = d.Init(); err != nil {
+		d.Close()
+		comp.initErr = fmt.Errorf("init dcmi: %w", err)
+	} else {
+		comp.dcmi = d
+		comp.collector = collector.New(d, sysfs.NewReader(""), spec)
+	}
 	comp.service = common.NewCommonService(ctx, cfg, consts.ComponentNameAscend, comp.GetTimeout(), comp.HealthCheck)
 	return comp, nil
 }
+
+func collectionFailedResult(err error) *common.Result {
+	checkerResult := &common.CheckerResult{
+		Name:      "collect",
+		ErrorName: "NPUCollectionFailed",
+		Status:    consts.StatusAbnormal,
+		Level:     consts.LevelCritical,
+		Detail:    err.Error(),
+	}
+	return &common.Result{
+		Item:     consts.ComponentNameAscend,
+		Status:   consts.StatusAbnormal,
+		Level:    consts.LevelCritical,
+		Checkers: []*common.CheckerResult{checkerResult},
+		Time:     time.Now(),
+	}
+}
 func (c *component) Name() string { return consts.ComponentNameAscend }
 func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
+	if c.initErr != nil {
+		result := collectionFailedResult(c.initErr)
+		c.storeResult(result, nil)
+		return result, nil
+	}
 	info, err := c.collector.Collect(ctx)
 	if err != nil {
-		return nil, err
+		result := collectionFailedResult(err)
+		c.storeResult(result, info)
+		return result, nil
 	}
 	if c.cfg.Ascend.EnableMetrics {
 		c.metrics.Export(info)
 	}
 	result := common.Check(ctx, c.Name(), info, c.checkers)
+	c.storeResult(result, info)
+	return result, nil
+}
+
+func (c *component) storeResult(result *common.Result, info common.Info) {
 	c.cacheMtx.Lock()
 	c.cacheBuffer[c.currIndex] = result
-	c.cacheInfo[c.currIndex] = info
+	var cachedInfo common.Info
+	if snapshot, ok := info.(*collector.Snapshot); ok && snapshot != nil {
+		cachedInfo = snapshot
+	}
+	c.cacheInfo[c.currIndex] = cachedInfo
 	c.currIndex = (c.currIndex + 1) % len(c.cacheBuffer)
 	c.cacheMtx.Unlock()
-	return result, nil
 }
 func (c *component) CacheResults() ([]*common.Result, error) {
 	c.cacheMtx.RLock()
@@ -120,8 +158,14 @@ func (c *component) LastInfo() (common.Info, error) {
 	return c.cacheInfo[i], nil
 }
 func (c *component) Start() <-chan *common.Result { return c.service.Start() }
-func (c *component) Stop() error                  { c.cancel(); c.dcmi.Close(); return c.service.Stop() }
-func (c *component) Status() bool                 { return c.service.Status() }
+func (c *component) Stop() error {
+	c.cancel()
+	if c.dcmi != nil {
+		c.dcmi.Close()
+	}
+	return c.service.Stop()
+}
+func (c *component) Status() bool { return c.service.Status() }
 func (c *component) GetTimeout() time.Duration {
 	if c.cfg.Ascend.QueryInterval.Duration > 0 {
 		return c.cfg.Ascend.QueryInterval.Duration
@@ -154,6 +198,7 @@ func formatSummary(s *collector.Snapshot, result *common.Result) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "NPU devices: %d/%d\n", s.DeviceCount, s.ExpectedCount)
 	b.WriteString("Device  Health  Temp(C)  Power(W)  HBM(MiB)          Boot  ECC\n")
+
 	for _, d := range s.Devices {
 		temp, power, hbm, boot, ecc := "-", "-", "-", "-", "-"
 		if d.Temperature != nil {
@@ -171,7 +216,17 @@ func formatSummary(s *collector.Snapshot, result *common.Result) string {
 		if d.ECC != nil {
 			ecc = fmt.Sprintf("S:%d D:%d", d.ECC.TotalSingleBit, d.ECC.TotalDoubleBit)
 		}
-		fmt.Fprintf(&b, "%-7d %-7d %-8s %-9s %-16s %-5s %s\n", d.ID, d.Health, temp, power, hbm, boot, ecc)
+		health := "-"
+		if d.HealthOK {
+			health = fmt.Sprintf("%d", d.Health)
+		}
+		fmt.Fprintf(&b, "%-7d %-7s %-8s %-9s %-16s %-5s %s\n", d.ID, health, temp, power, hbm, boot, ecc)
+		for _, fe := range d.Errors {
+			fmt.Fprintf(&b, "  Device %d: %s read failed: %s\n", d.ID, fe.Field, fe.Error)
+		}
+	}
+	for _, ve := range s.VersionErrors {
+		fmt.Fprintf(&b, "  %s read failed: %s\n", ve.Field, ve.Error)
 	}
 	b.WriteString("Checkers:\n")
 	for _, checker := range result.Checkers {

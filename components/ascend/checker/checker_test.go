@@ -7,6 +7,7 @@ import (
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
 	"github.com/scitix/sichek/consts"
+	"github.com/scitix/sichek/pkg/ascend/dcmi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,7 +16,7 @@ func TestDeviceLostRequiresBothSources(t *testing.T) {
 	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 7, ExpectedCount: 8, DeviceLostEvidence: true})
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
-	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, consts.LevelFatal, got.Level)
 }
 func TestFaultCheckerUsesHighestLevel(t *testing.T) {
 	checker := NewFaultCodeChecker(nil)
@@ -23,4 +24,226 @@ func TestFaultCheckerUsesHighestLevel(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
 	require.Equal(t, consts.LevelFatal, got.Level)
+}
+
+func TestDeviceLostRequiresBothSourcesIsFatal(t *testing.T) {
+	checker := NewDeviceLostChecker(&config.AscendSpec{DeviceCount: 8}, func(*collector.Snapshot) int { return 0 })
+	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 0, ExpectedCount: 8})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelFatal, got.Level)
+	require.Equal(t, "NPUDeviceLost", got.ErrorName)
+}
+
+func TestDeviceLostPassesWhenSysfsShowsAllCards(t *testing.T) {
+	checker := NewDeviceLostChecker(&config.AscendSpec{DeviceCount: 8}, func(*collector.Snapshot) int { return 8 })
+	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 0, ExpectedCount: 8})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+	require.Equal(t, consts.LevelInfo, got.Level)
+}
+
+func TestDeviceLostUnverifiableIsCollectionFailedCritical(t *testing.T) {
+	checker := NewDeviceLostChecker(&config.AscendSpec{DeviceCount: 8}, nil)
+	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 0, ExpectedCount: 8})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "NPUCollectionFailed", got.ErrorName)
+	require.Contains(t, got.Detail, "sysfs could not be verified")
+}
+
+func TestHealthMinus8012BecomesFatalFaultCode(t *testing.T) {
+	// Collector turns DCMI -8012 into 0x40F84E00; the fault_code checker must be Fatal.
+	m := &dcmi.Mock{IDs: []int{0}, Errors: map[string]error{"health:0": &dcmi.Error{Op: "health", Code: -8012}}}
+	col := collector.New(m, nil, &config.AscendSpec{DeviceCount: 1})
+	snap, err := col.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, snap.Devices[0].HealthOK)
+	var noReady bool
+	for _, fc := range snap.Devices[0].FaultCodes {
+		if fc.Code == 0x40F84E00 {
+			noReady = true
+		}
+	}
+	require.True(t, noReady, "expected 0x40F84E00 fault code from -8012")
+	got, err := NewFaultCodeChecker(nil).Check(context.Background(), snap)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelFatal, got.Level)
+}
+
+func TestCollectCheckerCriticalWhenAllHealthReadsFail(t *testing.T) {
+	got, err := (&collectChecker{}).Check(context.Background(), &collector.Snapshot{
+		Devices:    []collector.DeviceSnapshot{{ID: 0}, {ID: 1}},
+		Collection: map[string]collector.CollectionState{"inventory": {Success: true}, "health": {Success: false, Error: "health read failed on 2/2 devices"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "NPUCollectionFailed", got.ErrorName)
+}
+
+func TestCollectCheckerIgnoresSingleDeviceHealthFailure(t *testing.T) {
+	got, err := (&collectChecker{}).Check(context.Background(), &collector.Snapshot{
+		Devices:    []collector.DeviceSnapshot{{ID: 0, HealthOK: true}, {ID: 1, HealthOK: false, Errors: []collector.FieldError{{Field: "health", Error: "boom"}}}},
+		Collection: map[string]collector.CollectionState{"inventory": {Success: true}, "health": {Success: true}, "fault": {Success: true}, "ecc": {Success: true}, "telemetry": {Success: true}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+}
+
+func TestCollectCheckerStaleTolerance(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rounds int
+		want   string
+		detail string
+	}{
+		{"first stale round is normal", 1, consts.StatusNormal, "stale for 1 rounds"},
+		{"third stale round is normal", 3, consts.StatusNormal, "stale for 3 rounds"},
+		{"fourth stale round is critical", 4, consts.StatusAbnormal, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (&collectChecker{}).Check(context.Background(), &collector.Snapshot{
+				Stale: true, StaleRounds: tc.rounds,
+				Collection: map[string]collector.CollectionState{"inventory": {Success: true}},
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Status)
+			if tc.detail != "" {
+				require.Equal(t, tc.detail, got.Detail)
+			} else {
+				require.Equal(t, consts.LevelCritical, got.Level)
+			}
+		})
+	}
+}
+
+func TestHBMEccBaselineThenDoubleBitCritical(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalSingleBit: 1, TotalDoubleBit: 0}}}
+	col := collector.New(m, nil, &config.AscendSpec{DeviceCount: 1})
+	snap, err := col.Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, snap.ECCDelta, 1)
+	require.True(t, snap.ECCDelta[0].Baseline)
+	got, err := (&hbmECCChecker{spec: &config.AscendSpec{}}).Check(context.Background(), snap)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+
+	m.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalSingleBit: 1, TotalDoubleBit: 2, DoubleBitIsolatedPages: 1}
+	snap, err = col.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, snap.ECCDelta[0].Baseline)
+	require.EqualValues(t, 2, snap.ECCDelta[0].TotalDoubleBitDelta)
+	got, err = (&hbmECCChecker{spec: &config.AscendSpec{}}).Check(context.Background(), snap)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "NPUHBMECCError", got.ErrorName)
+}
+
+func TestHBMEccSingleBitDeltaWarning(t *testing.T) {
+	got, err := (&hbmECCChecker{spec: &config.AscendSpec{HBMECC: config.HBMECCTestSpec{SingleBitDeltaPerInterval: 1}}}).Check(context.Background(), &collector.Snapshot{
+		ECCDelta: []collector.ECCDelta{{Device: 2, TotalSingleBitDelta: 3}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Equal(t, "2", got.Device)
+}
+
+func TestCompareAscendVersion(t *testing.T) {
+	for _, tc := range []struct {
+		have, want string
+		wantCmp    int
+		wantErr    bool
+	}{
+		{"25.1.rc3.2", "25.1.rc4.1", -1, false},
+		{"25.1.rc3.2", "25.1.rc3.2", 0, false},
+		{"25.1.rc4.0", "25.1.rc3.2", 1, false},
+		{"25.1.rc3.2", "25.1.15.0", -1, false},
+		{"9.2.0.105.200", "9.2.0.105.200", 0, false},
+		{"9.2.0.105.199", "9.2.0.105.200", -1, false},
+		{"25.1.alpha1.0", "25.1.beta1.0", -1, false},
+		{"25.1.dev1.0", "25.1.alpha1.0", -1, false},
+		{"25.1.beta1.0", "25.1.rc1.0", -1, false},
+		{"25.1.rc1.0", "25.1.0.0", 1, false},
+		{"25.1.0.0", "25.1.beta9.0", -1, false},
+		{"not-a-version", "25.1.rc3.2", 0, true},
+		{"", "25.1.rc3.2", 0, true},
+		{"25.1.zzz3.2", "25.1.rc3.2", 0, true},
+	} {
+		t.Run(tc.have+"_vs_"+tc.want, func(t *testing.T) {
+			got, err := compareAscendVersion(tc.have, tc.want)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCmp, got)
+		})
+	}
+}
+
+func TestSoftwareCheckerVersionResults(t *testing.T) {
+	fw := "9.2.0.105.200"
+	spec := &config.AscendSpec{DriverVersion: ">=25.1.rc3.2", FirmwareVersion: ">=9.2.0.105.200"}
+	for _, tc := range []struct {
+		name     string
+		snapshot *collector.Snapshot
+		want     string
+		level    string
+	}{
+		{"driver below spec", &collector.Snapshot{DriverVersion: "25.1.rc3.1", Firmware: &fw}, consts.StatusAbnormal, consts.LevelWarning},
+		{"ok driver and firmware", &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw}, consts.StatusNormal, consts.LevelInfo},
+		{"unparsable driver", &collector.Snapshot{DriverVersion: "garbage!!", Firmware: &fw}, consts.StatusAbnormal, consts.LevelWarning},
+		{"missing driver unreadable", &collector.Snapshot{VersionErrors: []collector.FieldError{{Field: "driver_version", Error: "dcmi_version failed with DCMI code -1"}}, Firmware: &fw}, consts.StatusAbnormal, consts.LevelWarning},
+		{"missing firmware unreadable", &collector.Snapshot{DriverVersion: "25.1.rc3.2", VersionErrors: []collector.FieldError{{Field: "firmware_version", Error: "component_version failed with DCMI code -1"}}}, consts.StatusAbnormal, consts.LevelWarning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := (&softwareChecker{spec: spec}).Check(context.Background(), tc.snapshot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Status)
+			require.Equal(t, tc.level, got.Level)
+			require.Equal(t, "NPUSoftwareVersionLow", got.ErrorName)
+			if tc.want != consts.StatusNormal {
+				require.NotEmpty(t, got.Detail)
+			}
+		})
+	}
+}
+
+func TestSoftwareCheckerLowDriverAgainstSpec(t *testing.T) {
+	fw := "9.2.0.105.200"
+	spec := &config.AscendSpec{DriverVersion: ">=25.1.rc4.1", FirmwareVersion: ">=9.2.0.105.200"}
+	got, err := (&softwareChecker{spec: spec}).Check(context.Background(), &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Contains(t, got.Detail, "lower than spec")
+}
+
+func TestTemperatureScannerReportsHighestLevelAcrossDevices(t *testing.T) {
+	warn, crit := 70.0, 90.0
+	t0, t5 := 75, 95
+	got, err := (&temperatureChecker{spec: &config.AscendSpec{Temperature: config.TemperatureSpec{WarningC: &warn, CriticalC: &crit}}}).Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, Temperature: &t0}, {ID: 5, Temperature: &t5}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "0,5", got.Device)
+	require.Contains(t, got.Detail, "device 5")
+}
+
+func TestPowerVoltageScansAllDevices(t *testing.T) {
+	maxW := 400.0
+	p0, p3 := float32(420.0), float32(450.0)
+	got, err := (&powerVoltageChecker{spec: &config.AscendSpec{Power: config.PowerSpec{MaxW: &maxW}}}).Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, Power: &p0}, {ID: 3, Power: &p3}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Equal(t, "0,3", got.Device)
 }

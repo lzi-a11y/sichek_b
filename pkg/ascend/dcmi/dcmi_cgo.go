@@ -221,6 +221,11 @@ func cDriverHealth() (uint32, int) {
 	rc := C.sichek_dcmi_driver_health(&v)
 	return uint32(v), int(rc)
 }
+func cComponentVersion(id, typ int) (string, int) {
+	buf := make([]byte, 64)
+	rc := C.sichek_dcmi_component_version(C.int(id), C.int(typ), (*C.uchar)(unsafe.Pointer(&buf[0])), C.uint(len(buf)))
+	return string(buf), int(rc)
+}
 func cVersions() (Versions, int, int) {
 	dcmi := make([]byte, 64)
 	driver := make([]byte, 64)

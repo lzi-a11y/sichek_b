@@ -2,6 +2,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -19,10 +20,11 @@ type Collector struct {
 	inFlight    bool
 	last        *Snapshot
 	staleRounds int
+	previousECC map[int]dcmi.ECCInfo
 }
 
 func New(d dcmi.Interface, s Sysfs, spec *config.AscendSpec) *Collector {
-	return &Collector{dcmi: d, sysfs: s, spec: spec}
+	return &Collector{dcmi: d, sysfs: s, spec: spec, previousECC: map[int]dcmi.ECCInfo{}}
 }
 func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
@@ -34,6 +36,7 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 		out := clone(c.last)
 		out.Stale = true
 		c.staleRounds++
+		out.StaleRounds = c.staleRounds
 		c.mu.Unlock()
 		return out, nil
 	}
@@ -43,11 +46,14 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	out, err := c.collectOnce(ctx)
 	c.mu.Lock()
 	if err == nil {
+		out.StaleRounds = 0
 		c.last = clone(out)
 		c.staleRounds = 0
 	} else if c.last != nil {
 		fallback := clone(c.last)
 		fallback.Stale = true
+		c.staleRounds++
+		fallback.StaleRounds = c.staleRounds
 		out = fallback
 	}
 	c.mu.Unlock()
@@ -55,8 +61,21 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 }
 func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	out := &Snapshot{Time: time.Now(), ExpectedCount: c.spec.DeviceCount, Collection: map[string]CollectionState{}}
-	if err := c.dcmi.Init(); err != nil {
-		return out, err
+	if c.dcmi == nil {
+		return out, fmt.Errorf("dcmi interface is nil")
+	}
+	if v, err := c.dcmi.Versions(); err != nil {
+		out.VersionErrors = append(out.VersionErrors, FieldError{"driver_version", err.Error()})
+	} else {
+		out.DCMIVersion = v.DCMI
+		out.DriverVersion = v.Driver
+	}
+	if fw, err := c.dcmi.ComponentVersion(0, dcmi.ComponentTypeIMU); err != nil {
+		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", err.Error()})
+	} else if fw == "" {
+		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", "empty IMU firmware version"})
+	} else {
+		out.Firmware = &fw
 	}
 	ids, err := c.dcmi.DeviceList()
 	if err != nil {
@@ -69,21 +88,78 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		out.DeviceLostEvidence = true
 	}
 	out.Devices = make([]DeviceSnapshot, len(ids))
+	deltas := make([]*ECCDelta, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Add(1)
-		go func(i, id int) { defer wg.Done(); out.Devices[i] = c.collectDevice(ctx, id) }(i, id)
+		go func(i, id int) {
+			defer wg.Done()
+			out.Devices[i], deltas[i] = c.collectDevice(ctx, id)
+		}(i, id)
 	}
 	wg.Wait()
-	out.Collection["health"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	for _, d := range deltas {
+		if d != nil {
+			out.ECCDelta = append(out.ECCDelta, *d)
+		}
+	}
+	now := time.Now()
+	markCollection(out.Collection, "health", len(out.Devices), countFieldErrors(out.Devices, "health"), now)
+	markCollection(out.Collection, "fault", len(out.Devices), countFieldErrors(out.Devices, "fault_codes"), now)
+	markCollection(out.Collection, "ecc", len(out.Devices), countFieldErrors(out.Devices, "ecc"), now)
+	telemetryErrors := 0
+	for _, d := range out.Devices {
+		if hasAnyFieldError(d, "temperature", "power", "voltage", "hbm", "boot_status") {
+			telemetryErrors++
+		}
+	}
+	markCollection(out.Collection, "telemetry", len(out.Devices), telemetryErrors, now)
 	return out, nil
 }
-func (c *Collector) collectDevice(ctx context.Context, id int) DeviceSnapshot {
+
+// markCollection records the aggregate state of one DCMI call group. A group
+// only counts as failed when every enumerated device failed the call; a
+// single-card failure stays visible in DeviceSnapshot.Errors.
+func markCollection(m map[string]CollectionState, source string, total, failed int, now time.Time) {
+	if total > 0 && failed >= total {
+		m[source] = CollectionState{Error: fmt.Sprintf("%s read failed on %d/%d devices", source, failed, total)}
+		return
+	}
+	m[source] = CollectionState{Success: true, LastSuccess: now}
+}
+func countFieldErrors(devices []DeviceSnapshot, field string) int {
+	n := 0
+	for _, d := range devices {
+		for _, fe := range d.Errors {
+			if fe.Field == field {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+func hasAnyFieldError(d DeviceSnapshot, fields ...string) bool {
+	for _, fe := range d.Errors {
+		for _, f := range fields {
+			if fe.Field == f {
+				return true
+			}
+		}
+	}
+	return false
+}
+func (c *Collector) collectDevice(ctx context.Context, id int) (DeviceSnapshot, *ECCDelta) {
 	d := DeviceSnapshot{ID: id}
 	if v, err := c.dcmi.Health(id); err == nil {
 		d.Health = v
+		d.HealthOK = true
 	} else {
 		d.Errors = append(d.Errors, FieldError{"health", err.Error()})
+		var dcmiErr *dcmi.Error
+		if errors.As(err, &dcmiErr) && dcmiErr.Code == -8012 {
+			d.FaultCodes = append(d.FaultCodes, FaultCode{Code: 0x40F84E00, Description: "device not ready (-8012)"})
+		}
 	}
 	if v, err := c.dcmi.Temperature(id); err == nil {
 		d.Temperature = &v
@@ -105,8 +181,10 @@ func (c *Collector) collectDevice(ctx context.Context, id int) DeviceSnapshot {
 	} else {
 		d.Errors = append(d.Errors, FieldError{"hbm", err.Error()})
 	}
+	var eccDelta *ECCDelta
 	if v, err := c.dcmi.ECC(id); err == nil {
 		d.ECC = &dcmiECC{v.Enabled, v.SingleBit, v.DoubleBit, v.TotalSingleBit, v.TotalDoubleBit, v.SingleBitIsolatedPages, v.DoubleBitIsolatedPages}
+		eccDelta = c.updateECCDelta(id, v)
 	} else {
 		d.Errors = append(d.Errors, FieldError{"ecc", err.Error()})
 	}
@@ -116,7 +194,6 @@ func (c *Collector) collectDevice(ctx context.Context, id int) DeviceSnapshot {
 		d.Errors = append(d.Errors, FieldError{"boot_status", err.Error()})
 	}
 	if codes, err := c.dcmi.ErrorCodes(id); err == nil {
-		d.FaultCodes = make([]FaultCode, 0, len(codes))
 		for _, code := range codes {
 			desc, _ := c.dcmi.ErrorInfo(id, code)
 			d.FaultCodes = append(d.FaultCodes, FaultCode{code, desc})
@@ -124,7 +201,29 @@ func (c *Collector) collectDevice(ctx context.Context, id int) DeviceSnapshot {
 	} else {
 		d.Errors = append(d.Errors, FieldError{"fault_codes", err.Error()})
 	}
-	return d
+	return d, eccDelta
+}
+
+// updateECCDelta compares the current per-device ECC counters against the
+// previous round's sample. The first sample for a device is a baseline; a
+// counter that decreased (device reset, driver restart) also re-baselines.
+func (c *Collector) updateECCDelta(id int, cur dcmi.ECCInfo) *ECCDelta {
+	c.mu.Lock()
+	prev, ok := c.previousECC[id]
+	c.previousECC[id] = cur
+	c.mu.Unlock()
+	if !ok {
+		return &ECCDelta{Device: id, Baseline: true}
+	}
+	if cur.TotalSingleBit < prev.TotalSingleBit || cur.TotalDoubleBit < prev.TotalDoubleBit || cur.DoubleBitIsolatedPages < prev.DoubleBitIsolatedPages {
+		return &ECCDelta{Device: id, Baseline: true}
+	}
+	return &ECCDelta{
+		Device:                      id,
+		TotalSingleBitDelta:         int64(cur.TotalSingleBit) - int64(prev.TotalSingleBit),
+		TotalDoubleBitDelta:         int64(cur.TotalDoubleBit) - int64(prev.TotalDoubleBit),
+		DoubleBitIsolatedPagesDelta: int64(cur.DoubleBitIsolatedPages) - int64(prev.DoubleBitIsolatedPages),
+	}
 }
 func clone(in *Snapshot) *Snapshot {
 	if in == nil {
@@ -132,6 +231,8 @@ func clone(in *Snapshot) *Snapshot {
 	}
 	out := *in
 	out.Devices = append([]DeviceSnapshot(nil), in.Devices...)
+	out.ECCDelta = append([]ECCDelta(nil), in.ECCDelta...)
+	out.VersionErrors = append([]FieldError(nil), in.VersionErrors...)
 	out.Collection = map[string]CollectionState{}
 	for k, v := range in.Collection {
 		out.Collection[k] = v
