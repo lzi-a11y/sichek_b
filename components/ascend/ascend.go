@@ -214,8 +214,14 @@ func (c *component) PrintInfo(info common.Info, result *common.Result, summary b
 	pass := !(result.Status == consts.StatusAbnormal && result.Level != consts.LevelInfo)
 	if summary {
 		utils.PrintTitle("Ascend", "-")
-		if s, ok := info.(*collector.Snapshot); ok {
+		if s, ok := info.(*collector.Snapshot); ok && s != nil {
 			fmt.Print(formatSummary(s, result))
+		} else {
+			// No snapshot (DCMI init failure or collector error): still print
+			// the checker results so the user sees why the run failed.
+			var b strings.Builder
+			writeCheckerResults(&b, result)
+			fmt.Print(b.String())
 		}
 	}
 	return pass
@@ -256,19 +262,23 @@ func formatSummary(s *collector.Snapshot, result *common.Result) string {
 		fmt.Fprintf(&b, "  %s read failed: %s\n", ve.Field, ve.Error)
 	}
 	b.WriteString("Checkers:\n")
+	writeCheckerResults(&b, result)
+	return b.String()
+}
+
+func writeCheckerResults(b *strings.Builder, result *common.Result) {
 	for _, checker := range result.Checkers {
 		status := "PASS"
 		if checker.Status == consts.StatusAbnormal {
 			status = strings.ToUpper(checker.Level)
 		}
-		fmt.Fprintf(&b, "  %-28s %-8s", checker.ErrorName, status)
+		fmt.Fprintf(b, "  %-28s %-8s", checker.ErrorName, status)
 		if checker.Device != "" {
-			fmt.Fprintf(&b, " device=%s", checker.Device)
+			fmt.Fprintf(b, " device=%s", checker.Device)
 		}
 		if checker.Detail != "" {
-			fmt.Fprintf(&b, " %s", checker.Detail)
+			fmt.Fprintf(b, " %s", checker.Detail)
 		}
 		b.WriteByte('\n')
 	}
-	return b.String()
 }

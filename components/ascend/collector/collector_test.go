@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/scitix/sichek/components/ascend/config"
@@ -44,9 +45,12 @@ func TestCollectorMarksFieldErrorWithoutReusingValue(t *testing.T) {
 	require.Nil(t, got.Devices[0].HBM)
 }
 
-type fakeSysfs struct{ count int }
+type fakeSysfs struct {
+	count int
+	err   error
+}
 
-func (f fakeSysfs) DavinciCount() int { return f.count }
+func (f fakeSysfs) DavinciCount() (int, error) { return f.count, f.err }
 
 func TestHealthCollectionFailsOnlyWhenAllDevicesFail(t *testing.T) {
 	t.Run("all devices fail", func(t *testing.T) {
@@ -133,11 +137,31 @@ func TestECCDeltaBaselineGrowthAndReset(t *testing.T) {
 	require.EqualValues(t, 2, got.ECCDelta[0].TotalDoubleBitDelta)
 	require.EqualValues(t, 1, got.ECCDelta[0].DoubleBitIsolatedPagesDelta)
 
-	// Counter reset re-baselines instead of reporting a negative delta.
+	// A counter reset yields delta 0 for that counter only; it is not a
+	// whole-device baseline, and increases in other counters still show.
 	m.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalSingleBit: 0, TotalDoubleBit: 0}
 	got, err = c.Collect(context.Background())
 	require.NoError(t, err)
-	require.True(t, got.ECCDelta[0].Baseline)
+	require.False(t, got.ECCDelta[0].Baseline)
+	require.EqualValues(t, 0, got.ECCDelta[0].TotalSingleBitDelta)
+	require.EqualValues(t, 0, got.ECCDelta[0].TotalDoubleBitDelta)
+	require.EqualValues(t, 0, got.ECCDelta[0].DoubleBitIsolatedPagesDelta)
+}
+
+func TestECCDeltaIsPerFieldWhenOnlyOneCounterDecreases(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalSingleBit: 5}}}
+	c := New(m, nil, &config.AscendSpec{DeviceCount: 1})
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	// Single-bit counter went backwards while double-bit and isolated pages rose.
+	m.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalSingleBit: 1, TotalDoubleBit: 2, DoubleBitIsolatedPages: 1}
+	got, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.ECCDelta[0].Baseline)
+	require.EqualValues(t, 0, got.ECCDelta[0].TotalSingleBitDelta)
+	require.EqualValues(t, 2, got.ECCDelta[0].TotalDoubleBitDelta)
+	require.EqualValues(t, 1, got.ECCDelta[0].DoubleBitIsolatedPagesDelta)
 }
 
 func TestInventoryEmptyWithExpectedDevicesIsCollectionFailure(t *testing.T) {
@@ -300,4 +324,105 @@ func TestCollectorTrimsVersionStrings(t *testing.T) {
 	require.Equal(t, "25.1.rc3.2", got.DriverVersion)
 	require.NotNil(t, got.Firmware)
 	require.Equal(t, "9.2.0.105.200", *got.Firmware)
+}
+
+func TestCollectorDoesNotClaimDeviceLostWhenSysfsUnreadable(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0, 1, 2, 3, 4, 5, 6}, HealthByID: map[int]uint32{}}
+	got, err := New(m, fakeSysfs{err: errors.New("no devdrv-class")}, &config.AscendSpec{DeviceCount: 8}).Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.DeviceLostEvidence, "unreadable sysfs must not count as evidence of a dropped card")
+
+	got, err = New(m, fakeSysfs{count: 7}, &config.AscendSpec{DeviceCount: 8}).Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.DeviceLostEvidence)
+}
+
+func TestComponentVersionReadOnFirstEnumeratedDevice(t *testing.T) {
+	t.Run("uses first device id, not hardcoded zero", func(t *testing.T) {
+		// Device 0 does not exist in this enumeration: reading device 0 (as the
+		// old code did) must not be what succeeds here.
+		m := &dcmi.Mock{IDs: []int{3, 5}, HealthByID: map[int]uint32{3: 0, 5: 0}, ComponentVersionsByID: map[int]string{3: "9.2.0.105.200"}, Errors: map[string]error{"component_version:0": errors.New("card 0 gone")}}
+		got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, got.Firmware)
+		require.Equal(t, "9.2.0.105.200", *got.Firmware)
+		require.Empty(t, got.VersionErrors)
+	})
+	t.Run("no devices skips firmware read without version error", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: nil, Errors: map[string]error{"component_version:0": errors.New("would fail on 0")}}
+		got, err := New(m, nil, &config.AscendSpec{DeviceCount: 8}).Collect(context.Background())
+		require.NoError(t, err)
+		require.Nil(t, got.Firmware)
+		require.Empty(t, got.VersionErrors)
+		require.False(t, got.Collection["inventory"].Success)
+	})
+}
+
+func TestClonePreservesECCDeltaAndVersionErrors(t *testing.T) {
+	in := &Snapshot{
+		ECCDelta:      []ECCDelta{{Device: 1, TotalDoubleBitDelta: 2}},
+		VersionErrors: []FieldError{{Field: "firmware_version", Error: "imu unavailable"}},
+		Collection:    map[string]CollectionState{"inventory": {Success: true}},
+	}
+	out := clone(in)
+	out.ECCDelta[0].TotalDoubleBitDelta = 99
+	out.VersionErrors[0].Error = "mutated"
+	out.Collection["inventory"] = CollectionState{Success: false}
+	require.EqualValues(t, 2, in.ECCDelta[0].TotalDoubleBitDelta)
+	require.Equal(t, "imu unavailable", in.VersionErrors[0].Error)
+	require.True(t, in.Collection["inventory"].Success)
+}
+
+func TestConcurrentCollectRunsOneCollection(t *testing.T) {
+	slow := &blockingDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	c := New(slow, nil, &config.AscendSpec{DeviceCount: 1})
+	// Prime last so the concurrent caller can return a stale snapshot instead
+	// of an in-flight error.
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	before := slow.listCalls.Load()
+	slow.block.Store(true)
+	realDone := make(chan *Snapshot, 1)
+	realErr := make(chan error, 1)
+	go func() {
+		snap, err := c.Collect(context.Background())
+		realErr <- err
+		realDone <- snap
+	}()
+	<-slow.entered
+
+	// While the first collection is blocked inside DCMI, a second caller must
+	// get the last snapshot marked stale without running DCMI at all.
+	stale, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, stale.Stale)
+	require.Equal(t, 1, stale.StaleRounds)
+
+	close(slow.release)
+	fresh := <-realDone
+	require.NoError(t, <-realErr)
+	require.NotNil(t, fresh)
+	require.False(t, fresh.Stale)
+	require.EqualValues(t, 1, slow.listCalls.Load()-before, "only one real DeviceList call")
+}
+
+type blockingDCMI struct {
+	*dcmi.Mock
+	block     atomic.Bool
+	entered   chan struct{}
+	release   chan struct{}
+	once      sync.Once
+	listCalls atomic.Int32
+}
+
+func (b *blockingDCMI) DeviceList() ([]int, error) {
+	b.listCalls.Add(1)
+	if b.block.Load() {
+		b.once.Do(func() {
+			b.entered <- struct{}{}
+			<-b.release
+		})
+	}
+	return b.Mock.DeviceList()
 }

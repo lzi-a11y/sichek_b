@@ -42,9 +42,23 @@ func (r *Reader) Ports() ([]Port, error) {
 	}
 	return out, nil
 }
-func (r *Reader) DavinciCount() int {
-	matches, _ := filepath.Glob(filepath.Join(r.Root, "class/devdrv-class/davinci*"))
-	return len(matches)
+
+// DavinciCount returns how many davinci* device entries exist under
+// <root>/class/devdrv-class. An error means the directory could not be read
+// (path missing, /sys not mounted, non-Ascend host), which is distinct from a
+// readable directory that simply contains zero devices.
+func (r *Reader) DavinciCount() (int, error) {
+	dir := filepath.Join(r.Root, "class/devdrv-class")
+	if fi, err := os.Stat(dir); err != nil {
+		return 0, err
+	} else if !fi.IsDir() {
+		return 0, fmt.Errorf("%s is not a directory", dir)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "davinci*"))
+	if err != nil {
+		return 0, err
+	}
+	return len(matches), nil
 }
 func (r *Reader) NetdevState(name string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(r.Root, "class/net", name, "operstate"))

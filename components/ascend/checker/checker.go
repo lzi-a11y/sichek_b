@@ -12,14 +12,15 @@ import (
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/faultcode"
 	"github.com/scitix/sichek/pkg/ascend/sysfs"
+	"github.com/sirupsen/logrus"
 )
 
 type deviceLostChecker struct {
 	spec       *config.AscendSpec
-	sysfsCount func(*collector.Snapshot) int
+	sysfsCount func(*collector.Snapshot) (int, error)
 }
 
-func NewDeviceLostChecker(spec *config.AscendSpec, sysfsCount func(*collector.Snapshot) int) common.Checker {
+func NewDeviceLostChecker(spec *config.AscendSpec, sysfsCount func(*collector.Snapshot) (int, error)) common.Checker {
 	return &deviceLostChecker{spec: spec, sysfsCount: sysfsCount}
 }
 func (c *deviceLostChecker) Name() string { return "device_lost" }
@@ -34,10 +35,11 @@ func (c *deviceLostChecker) Check(_ context.Context, data any) (*common.CheckerR
 	}
 	fewer := expected > 0 && s.DeviceCount < expected
 	sysfsObserved := 0
+	sysfsErr := fmt.Errorf("sysfs counter not configured")
 	sysfsFewer := false
 	if c.sysfsCount != nil {
-		sysfsObserved = c.sysfsCount(s)
-		sysfsFewer = sysfsObserved < expected
+		sysfsObserved, sysfsErr = c.sysfsCount(s)
+		sysfsFewer = sysfsErr == nil && sysfsObserved < expected
 	}
 	lost := s.DeviceLostEvidence || (fewer && sysfsFewer)
 	r := normal(c.Name(), "NPUDeviceLost")
@@ -50,17 +52,17 @@ func (c *deviceLostChecker) Check(_ context.Context, data any) (*common.CheckerR
 		r.Device = "node"
 		return r, nil
 	}
-	// DCMI reports fewer devices than expected, but sysfs disagrees (or could
-	// not be read): the cards are present so this is a collection failure, not
-	// a dropped card. Never let the disagreement pass as healthy.
+	// DCMI reports fewer devices than expected, but sysfs disagrees or could
+	// not be read: the cards are present (or unverified) so this is a
+	// collection failure, not a dropped card. Never let it pass as healthy.
 	if fewer {
 		r.ErrorName = "NPUCollectionFailed"
 		r.Status = consts.StatusAbnormal
 		r.Level = consts.LevelCritical
 		r.Spec = strconv.Itoa(expected)
 		r.Curr = strconv.Itoa(s.DeviceCount)
-		if c.sysfsCount == nil {
-			r.Detail = fmt.Sprintf("DCMI reports %d of %d devices but sysfs could not be verified", s.DeviceCount, expected)
+		if sysfsErr != nil {
+			r.Detail = fmt.Sprintf("DCMI reports %d of %d devices but sysfs could not be verified: %v", s.DeviceCount, expected, sysfsErr)
 		} else {
 			r.Detail = fmt.Sprintf("DCMI reports %d of %d devices while sysfs shows %d; DCMI enumeration is unreliable", s.DeviceCount, expected, sysfsObserved)
 		}
@@ -121,7 +123,7 @@ func normal(name, errorName string) *common.CheckerResult {
 }
 
 func NewCheckers(spec *config.AscendSpec) []common.Checker {
-	sysfsCount := func(*collector.Snapshot) int { return sysfs.NewReader("").DavinciCount() }
+	sysfsCount := func(*collector.Snapshot) (int, error) { return sysfs.NewReader("").DavinciCount() }
 	return []common.Checker{
 		NewDeviceLostChecker(spec, sysfsCount),
 		NewFaultCodeChecker(spec.FaultCodeOverrides),
@@ -143,7 +145,7 @@ func (c *temperatureChecker) Check(_ context.Context, data any) (*common.Checker
 		return nil, fmt.Errorf("expected ascend snapshot")
 	}
 	r := normal(c.Name(), "NPUTemperatureHigh")
-	if c.spec.Temperature.WarningC == nil && c.spec.Temperature.CriticalC == nil {
+	if c.spec == nil || (c.spec.Temperature.WarningC == nil && c.spec.Temperature.CriticalC == nil) {
 		return r, nil
 	}
 	level := consts.LevelInfo
@@ -186,6 +188,9 @@ func (c *powerVoltageChecker) Check(_ context.Context, data any) (*common.Checke
 		return nil, fmt.Errorf("expected ascend snapshot")
 	}
 	r := normal(c.Name(), "NPUPowerVoltageAbnormal")
+	if c.spec == nil {
+		return r, nil
+	}
 	level := consts.LevelInfo
 	var devices, details []string
 	for _, d := range s.Devices {
@@ -276,21 +281,6 @@ func (*collectChecker) Check(_ context.Context, data any) (*common.CheckerResult
 			return r, nil
 		}
 	}
-	if len(s.Devices) > 0 {
-		allFailed := true
-		for _, d := range s.Devices {
-			if d.HealthOK {
-				allFailed = false
-				break
-			}
-		}
-		if allFailed {
-			r.Status = consts.StatusAbnormal
-			r.Level = consts.LevelCritical
-			r.Detail = fmt.Sprintf("health read failed on all %d devices", len(s.Devices))
-			return r, nil
-		}
-	}
 	return r, nil
 }
 
@@ -339,6 +329,22 @@ type softwareChecker struct{ spec *config.AscendSpec }
 
 func (c *softwareChecker) Name() string { return "software" }
 
+// parseVersionSpec extracts the baseline version from a spec string. Only a
+// leading ">=" or a bare version are supported; any other operator character
+// is a spec configuration error, reported as an error and never as a node
+// issue.
+func parseVersionSpec(spec string) (string, error) {
+	spec = strings.TrimSpace(spec)
+	version := strings.TrimPrefix(spec, ">=")
+	if version != "" && strings.ContainsAny(version[:1], "<>=!*~") {
+		return "", fmt.Errorf("unsupported version operator in spec %q", spec)
+	}
+	if strings.TrimSpace(version) == "" {
+		return "", fmt.Errorf("empty version spec %q", spec)
+	}
+	return version, nil
+}
+
 func (c *softwareChecker) Check(_ context.Context, data any) (*common.CheckerResult, error) {
 	s, ok := data.(*collector.Snapshot)
 	if !ok {
@@ -355,7 +361,6 @@ func (c *softwareChecker) Check(_ context.Context, data any) (*common.CheckerRes
 	for _, ve := range s.VersionErrors {
 		versionErrs = append(versionErrs, fmt.Sprintf("%s: %s", ve.Field, ve.Error))
 	}
-	level := consts.LevelInfo
 	curr := []string{}
 	if s.DriverVersion != "" {
 		curr = append(curr, s.DriverVersion)
@@ -363,38 +368,50 @@ func (c *softwareChecker) Check(_ context.Context, data any) (*common.CheckerRes
 	if s.Firmware != nil && *s.Firmware != "" {
 		curr = append(curr, *s.Firmware)
 	}
+	specParts := []string{}
+	if wantDriver != "" {
+		specParts = append(specParts, wantDriver)
+	}
+	if wantFirmware != "" {
+		specParts = append(specParts, wantFirmware)
+	}
 	r.Curr = strings.Join(curr, ",")
-	r.Spec = strings.Join([]string{wantDriver, wantFirmware}, ",")
-	driverDown := false
-	if s.DriverVersion == "" {
-		driverDown = true
-		details = append(details, "driver version unreadable")
-	} else if wantDriver != "" {
-		cmp, err := compareAscendVersion(s.DriverVersion, strings.TrimPrefix(wantDriver, ">="))
+	r.Spec = strings.Join(specParts, ",")
+	level := consts.LevelInfo
+	judge := func(kind, have, want string) {
+		if want == "" {
+			// No baseline configured: observe only. An unreadable value with no
+			// baseline cannot be judged and must not warn every round.
+			if have == "" {
+				details = append(details, kind+" version unreadable (no spec baseline configured)")
+			}
+			return
+		}
+		wantVersion, err := parseVersionSpec(want)
+		if err != nil {
+			logrus.WithField("component", "ascend").Warnf("software checker: %s spec value %q is not comparable: %v", kind, want, err)
+			details = append(details, fmt.Sprintf("%s spec value %q is not comparable: %v", kind, want, err))
+			return
+		}
+		if have == "" {
+			level = consts.LevelWarning
+			details = append(details, kind+" version unreadable")
+			return
+		}
+		cmp, err := compareAscendVersion(have, wantVersion)
 		if err != nil {
 			level = consts.LevelWarning
-			details = append(details, fmt.Sprintf("driver version %q not comparable with spec %q: %v", s.DriverVersion, wantDriver, err))
-		} else if cmp < 0 {
+			details = append(details, fmt.Sprintf("%s version %q not comparable with spec %q: %v", kind, have, want, err))
+			return
+		}
+		if cmp < 0 {
 			level = consts.LevelWarning
-			details = append(details, fmt.Sprintf("driver version %s is lower than spec %s", s.DriverVersion, wantDriver))
+			details = append(details, fmt.Sprintf("%s version %s is lower than spec %s", kind, have, want))
 		}
 	}
-	firmwareDown := false
-	if s.Firmware == nil || *s.Firmware == "" {
-		firmwareDown = true
-		details = append(details, "firmware version unreadable")
-	} else if wantFirmware != "" {
-		cmp, err := compareAscendVersion(*s.Firmware, strings.TrimPrefix(wantFirmware, ">="))
-		if err != nil {
-			level = consts.LevelWarning
-			details = append(details, fmt.Sprintf("firmware version %q not comparable with spec %q: %v", *s.Firmware, wantFirmware, err))
-		} else if cmp < 0 {
-			level = consts.LevelWarning
-			details = append(details, fmt.Sprintf("firmware version %s is lower than spec %s", *s.Firmware, wantFirmware))
-		}
-	}
-	if driverDown || firmwareDown {
-		level = consts.LevelWarning
+	judge("driver", s.DriverVersion, wantDriver)
+	judge("firmware", derefString(s.Firmware), wantFirmware)
+	if level == consts.LevelWarning {
 		if len(versionErrs) > 0 {
 			details = append(details, strings.Join(versionErrs, "; "))
 		}
@@ -403,9 +420,9 @@ func (c *softwareChecker) Check(_ context.Context, data any) (*common.CheckerRes
 	if level != consts.LevelInfo {
 		r.Status = consts.StatusAbnormal
 		r.Level = level
-		r.Detail = strings.Join(details, "; ")
 		r.Suggestion = "check DCMI firmware/driver versions and update to the spec baseline"
 	}
+	r.Detail = strings.Join(details, "; ")
 	return r, nil
 }
 
@@ -426,22 +443,28 @@ func compareAscendVersion(have, want string) (int, error) {
 	if len(wv) > n {
 		n = len(wv)
 	}
+	// A missing trailing segment is a released zero, not a "dev" zero, so
+	// 25.1 == 25.1.0 while 25.1.rc3 < 25.1.rc3.2.
+	zero := ascendSegment{num: 0, rank: ascendReleaseRank}
 	for i := 0; i < n; i++ {
-		a, b := ascendSegment{}, ascendSegment{}
+		a, b := zero, zero
 		if i < len(hv) {
 			a = hv[i]
 		}
 		if i < len(wv) {
 			b = wv[i]
 		}
-		if a.num != b.num {
-			if a.num < b.num {
+		// Release ordering dominates the segment number: any release beats any
+		// pre-release at the same segment (25.1.rc4.1 < 25.1.0), and within the
+		// same tag the numbers order the candidates (rc3 < rc4).
+		if a.rank != b.rank {
+			if a.rank < b.rank {
 				return -1, nil
 			}
 			return 1, nil
 		}
-		if a.rank != b.rank {
-			if a.rank < b.rank {
+		if a.num != b.num {
+			if a.num < b.num {
 				return -1, nil
 			}
 			return 1, nil
@@ -496,10 +519,12 @@ func parseAscendVersion(v string) ([]ascendSegment, error) {
 	return out, nil
 }
 
+const ascendReleaseRank = 5
+
 func ascendTagRank(tag string) (int, bool) {
 	switch tag {
 	case "":
-		return 5, true
+		return ascendReleaseRank, true
 	case "dev":
 		return 0, true
 	case "alpha":

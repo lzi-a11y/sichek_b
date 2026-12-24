@@ -12,7 +12,7 @@ import (
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
 )
 
-type Sysfs interface{ DavinciCount() int }
+type Sysfs interface{ DavinciCount() (int, error) }
 type Collector struct {
 	dcmi        dcmi.Interface
 	sysfs       Sysfs
@@ -50,14 +50,10 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 		out.StaleRounds = 0
 		c.last = clone(out)
 		c.staleRounds = 0
-	} else if c.last != nil {
-		fallback := clone(c.last)
-		fallback.Stale = true
-		c.staleRounds++
-		fallback.StaleRounds = c.staleRounds
-		out = fallback
 	}
 	c.mu.Unlock()
+	// collectOnce only errors when the collector has no DCMI interface, which
+	// HealthCheck reports as a Critical collection failure.
 	return out, err
 }
 
@@ -129,26 +125,35 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		out.DCMIVersion = trimVersion(v.DCMI)
 		out.DriverVersion = trimVersion(v.Driver)
 	}
-	if fw, err := c.dcmi.ComponentVersion(0, dcmi.ComponentTypeIMU); err != nil {
-		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", err.Error()})
-	} else if fw = trimVersion(fw); fw == "" {
-		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", "empty IMU firmware version"})
-	} else {
-		out.Firmware = &fw
-	}
 	ids, err := c.dcmi.DeviceList()
 	if err != nil {
 		out.Collection["inventory"] = CollectionState{Error: err.Error()}
 		return out, nil
 	}
 	out.DeviceCount = len(ids)
+	// The IMU firmware is per card, not per device, but reading it needs an
+	// enumerated id: use the first device actually present. With no devices
+	// there is nothing to ask (the empty inventory is already reported).
+	if len(ids) > 0 {
+		if fw, err := c.dcmi.ComponentVersion(ids[0], dcmi.ComponentTypeIMU); err != nil {
+			out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", err.Error()})
+		} else if fw = trimVersion(fw); fw == "" {
+			out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", "empty IMU firmware version"})
+		} else {
+			out.Firmware = &fw
+		}
+	}
 	if len(ids) == 0 && c.spec.DeviceCount > 0 {
 		out.Collection["inventory"] = CollectionState{Error: fmt.Sprintf("DCMI enumerated 0 of %d expected devices", c.spec.DeviceCount)}
 	} else {
 		out.Collection["inventory"] = CollectionState{Success: true, LastSuccess: time.Now()}
 	}
-	if len(ids) < c.spec.DeviceCount && c.sysfs != nil && c.sysfs.DavinciCount() < c.spec.DeviceCount {
-		out.DeviceLostEvidence = true
+	if len(ids) < c.spec.DeviceCount && c.sysfs != nil {
+		// Only positive evidence counts: sysfs must be readable AND show fewer
+		// cards than expected. An unreadable sysfs is not evidence of a drop.
+		if n, err := c.sysfs.DavinciCount(); err == nil && n < c.spec.DeviceCount {
+			out.DeviceLostEvidence = true
+		}
 	}
 	out.Devices = make([]DeviceSnapshot, len(ids))
 	deltas := make([]*ECCDelta, len(ids))
@@ -274,8 +279,10 @@ func (c *Collector) collectDevice(ctx context.Context, id int) (DeviceSnapshot, 
 }
 
 // updateECCDelta compares the current per-device ECC counters against the
-// previous round's sample. The first sample for a device is a baseline; a
-// counter that decreased (device reset, driver restart) also re-baselines.
+// previous round's sample. The first sample for a device is a baseline. Deltas
+// are computed per counter: one counter that decreased (device reset, driver
+// restart) re-baselines only itself and yields delta 0, so a real increase in
+// another counter is still reported.
 func (c *Collector) updateECCDelta(id int, cur dcmi.ECCInfo) *ECCDelta {
 	c.mu.Lock()
 	prev, ok := c.previousECC[id]
@@ -284,15 +291,19 @@ func (c *Collector) updateECCDelta(id int, cur dcmi.ECCInfo) *ECCDelta {
 	if !ok {
 		return &ECCDelta{Device: id, Baseline: true}
 	}
-	if cur.TotalSingleBit < prev.TotalSingleBit || cur.TotalDoubleBit < prev.TotalDoubleBit || cur.DoubleBitIsolatedPages < prev.DoubleBitIsolatedPages {
-		return &ECCDelta{Device: id, Baseline: true}
-	}
 	return &ECCDelta{
 		Device:                      id,
-		TotalSingleBitDelta:         int64(cur.TotalSingleBit) - int64(prev.TotalSingleBit),
-		TotalDoubleBitDelta:         int64(cur.TotalDoubleBit) - int64(prev.TotalDoubleBit),
-		DoubleBitIsolatedPagesDelta: int64(cur.DoubleBitIsolatedPages) - int64(prev.DoubleBitIsolatedPages),
+		TotalSingleBitDelta:         nonNegativeDelta(int64(cur.TotalSingleBit), int64(prev.TotalSingleBit)),
+		TotalDoubleBitDelta:         nonNegativeDelta(int64(cur.TotalDoubleBit), int64(prev.TotalDoubleBit)),
+		DoubleBitIsolatedPagesDelta: nonNegativeDelta(int64(cur.DoubleBitIsolatedPages), int64(prev.DoubleBitIsolatedPages)),
 	}
+}
+
+func nonNegativeDelta(cur, prev int64) int64 {
+	if cur < prev {
+		return 0
+	}
+	return cur - prev
 }
 func clone(in *Snapshot) *Snapshot {
 	if in == nil {

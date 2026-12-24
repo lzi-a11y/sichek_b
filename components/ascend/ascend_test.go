@@ -3,6 +3,9 @@ package ascend
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -169,4 +172,56 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.eccCalls())
 	require.Equal(t, consts.StatusNormal, findChecker(res, "hbm_ecc").Status)
+}
+
+func TestPrintInfoWithoutSnapshotPrintsCheckerReason(t *testing.T) {
+	comp := &component{}
+	res := collectionFailedResult(errors.New("open dcmi: libdcmi.so not found"))
+	pass := comp.PrintInfo(nil, res, true)
+	require.False(t, pass)
+	out := captureStdout(t, func() { comp.PrintInfo(nil, res, true) })
+	require.Contains(t, out, "NPUCollectionFailed")
+	require.Contains(t, out, "open dcmi: libdcmi.so not found")
+}
+
+func TestNewComponentWiringWithMissingDCMILibrary(t *testing.T) {
+	t.Setenv("SICHEK_ASCEND_DCMI_PATH", filepath.Join(t.TempDir(), "nonexistent", "libdcmi.so"))
+	comp, err := newComponent("", "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, comp)
+	require.Error(t, comp.initErr)
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, consts.StatusAbnormal, res.Status)
+	require.Equal(t, consts.LevelCritical, res.Level)
+	require.Len(t, res.Checkers, 1)
+	require.Equal(t, "collect", res.Checkers[0].Name)
+	require.Equal(t, "NPUCollectionFailed", res.Checkers[0].ErrorName)
+	require.Contains(t, res.Checkers[0].Detail, "nonexistent")
+	require.Contains(t, res.Checkers[0].Detail, "libdcmi")
+	info, err := comp.LastInfo()
+	require.NoError(t, err)
+	require.Nil(t, info, "no typed-nil snapshot in the cache")
+	out := captureStdout(t, func() { comp.PrintInfo(info, res, true) })
+	require.Contains(t, out, "NPUCollectionFailed")
+	require.Contains(t, out, "nonexistent")
+	require.NoError(t, comp.Stop())
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- string(data)
+	}()
+	fn()
+	_ = w.Close()
+	os.Stdout = old
+	return <-done
 }

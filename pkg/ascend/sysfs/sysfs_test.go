@@ -26,5 +26,22 @@ func TestReaderDavinciCount(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "class/devdrv-class/davinci0"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "class/devdrv-class/davinci1"), 0o755))
-	require.Equal(t, 2, NewReader(root).DavinciCount())
+	count, err := NewReader(root).DavinciCount()
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+}
+
+func TestReaderDavinciCountDistinguishesEmptyFromUnreadable(t *testing.T) {
+	t.Run("missing directory is an error", func(t *testing.T) {
+		count, err := NewReader(t.TempDir()).DavinciCount()
+		require.Error(t, err)
+		require.Equal(t, 0, count)
+	})
+	t.Run("existing directory without devices is zero", func(t *testing.T) {
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "class/devdrv-class"), 0o755))
+		count, err := NewReader(root).DavinciCount()
+		require.NoError(t, err)
+		require.Equal(t, 0, count)
+	})
 }
