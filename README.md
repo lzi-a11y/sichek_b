@@ -35,6 +35,7 @@ By defining a series of health and performance detection rules, Sichek proactive
   - **Nvidia GPUs**: Detect GPU losses, ECC errors, NVLink status, power and thermal issues, etc.
   - **Infiniband/Ethernet NICs**: Diagnose hardware errors, connectivity issues, and firmware inconsistencies, etc.
   - **CPUs**: Detect performance configuration errors, etc.
+  - **Ascend NPUs and UB network**: Detect NPU loss, fault codes, HBM ECC, software versions, UB port link/speed/error counters and hrn5 NIC issues on Huawei Ascend 950DT nodes (opt-in, see [docs/ascend.md](./docs/ascend.md)).
   - **PCIe Degradation**: Detect PCIe degradation to ensure high performance.
   - **System Logs**: Identify kernel deadlocks, corrupted file systems, and other critical errors.
 
@@ -102,7 +103,7 @@ You can trigger node diagnostics and get the results directly by running the fol
   ![sichek-all.png](./docs/assets/sichek-all.png)
 
 
-You can also run individual components,  such as  `sichek gpu`, `sichek infiniband`, `sichek gpfs`, `sichek cpu`, `sichek nccl`, `sichek hang`. Run `sichek -h` for more options.
+You can also run individual components,  such as  `sichek gpu`, `sichek infiniband`, `sichek gpfs`, `sichek cpu`, `sichek nccl`, `sichek hang`. On Huawei Ascend 950DT nodes the opt-in `sichek ascend` and `sichek ubnet` components check the NPUs and their UB network (see [docs/ascend.md](./docs/ascend.md)). Run `sichek -h` for more options.
 
 The output of the sichek command will display a summary of the check and detailed events if any errors are detected.
 
