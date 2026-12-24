@@ -101,3 +101,6 @@ pkg-centos8:
 
 clean:
 	rm -f build/bin/*
+
+ascend-abi-arm64:
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc go test -c -o /tmp/sichek-dcmi-arm64.test ./pkg/ascend/dcmi -run TestABI -count=1
