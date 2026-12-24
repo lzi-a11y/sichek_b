@@ -9,6 +9,7 @@ package ascend
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -143,11 +144,49 @@ func (c *component) PrintInfo(info common.Info, result *common.Result, summary b
 	if summary {
 		utils.PrintTitle("Ascend", "-")
 		if s, ok := info.(*collector.Snapshot); ok {
-			fmt.Printf("NPU devices: %d/%d\n", s.DeviceCount, s.ExpectedCount)
-			for _, d := range s.Devices {
-				fmt.Printf("device=%d health=%d\n", d.ID, d.Health)
-			}
+			fmt.Print(formatSummary(s, result))
 		}
 	}
 	return pass
+}
+
+func formatSummary(s *collector.Snapshot, result *common.Result) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "NPU devices: %d/%d\n", s.DeviceCount, s.ExpectedCount)
+	b.WriteString("Device  Health  Temp(C)  Power(W)  HBM(MiB)          Boot  ECC\n")
+	for _, d := range s.Devices {
+		temp, power, hbm, boot, ecc := "-", "-", "-", "-", "-"
+		if d.Temperature != nil {
+			temp = fmt.Sprintf("%d", *d.Temperature)
+		}
+		if d.Power != nil {
+			power = fmt.Sprintf("%.1f", *d.Power)
+		}
+		if d.HBM != nil {
+			hbm = fmt.Sprintf("%d/%d", d.HBM.UsedMiB, d.HBM.TotalMiB)
+		}
+		if d.BootStatus != nil {
+			boot = fmt.Sprintf("%d", *d.BootStatus)
+		}
+		if d.ECC != nil {
+			ecc = fmt.Sprintf("S:%d D:%d", d.ECC.TotalSingleBit, d.ECC.TotalDoubleBit)
+		}
+		fmt.Fprintf(&b, "%-7d %-7d %-8s %-9s %-16s %-5s %s\n", d.ID, d.Health, temp, power, hbm, boot, ecc)
+	}
+	b.WriteString("Checkers:\n")
+	for _, checker := range result.Checkers {
+		status := "PASS"
+		if checker.Status == consts.StatusAbnormal {
+			status = strings.ToUpper(checker.Level)
+		}
+		fmt.Fprintf(&b, "  %-28s %-8s", checker.ErrorName, status)
+		if checker.Device != "" {
+			fmt.Fprintf(&b, " device=%s", checker.Device)
+		}
+		if checker.Detail != "" {
+			fmt.Fprintf(&b, " %s", checker.Detail)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }

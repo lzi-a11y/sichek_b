@@ -9,6 +9,7 @@ package ubnet
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -145,8 +146,44 @@ func (c *component) PrintInfo(info common.Info, result *common.Result, summary b
 	if summary {
 		utils.PrintTitle("UBNet", "-")
 		if s, ok := info.(*collector.Snapshot); ok {
-			fmt.Printf("UB ports: %d, hrn5: %d\n", len(s.Ports), len(s.HostPorts))
+			fmt.Print(formatSummary(s, result))
 		}
 	}
 	return pass
+}
+
+func formatSummary(s *collector.Snapshot, result *common.Result) string {
+	var b strings.Builder
+	up, speed400, hrnUp := 0, 0, 0
+	for _, p := range s.Ports {
+		if strings.EqualFold(p.LinkStatus, "UP") {
+			up++
+		}
+		if p.SpeedGbps >= 400 {
+			speed400++
+		}
+	}
+	for _, p := range s.HostPorts {
+		if p.State == "4: ACTIVE" && p.PhysState == "5: LinkUp" {
+			hrnUp++
+		}
+	}
+	fmt.Fprintf(&b, "UB ports: %d/%d UP, %d/%d at >=400Gbps\n", up, len(s.Ports), speed400, len(s.Ports))
+	fmt.Fprintf(&b, "hrn5: %d/%d ACTIVE, LinkUp\n", hrnUp, len(s.HostPorts))
+	b.WriteString("Checkers:\n")
+	for _, checker := range result.Checkers {
+		status := "PASS"
+		if checker.Status == consts.StatusAbnormal {
+			status = strings.ToUpper(checker.Level)
+		}
+		fmt.Fprintf(&b, "  %-28s %-8s", checker.ErrorName, status)
+		if checker.Device != "" {
+			fmt.Fprintf(&b, " device=%s", checker.Device)
+		}
+		if checker.Detail != "" {
+			fmt.Fprintf(&b, " %s", checker.Detail)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
