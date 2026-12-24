@@ -168,7 +168,18 @@ func formatSummary(s *collector.Snapshot, result *common.Result) string {
 			hrnUp++
 		}
 	}
-	fmt.Fprintf(&b, "UB ports: %d/%d UP, %d/%d at >=400Gbps\n", up, len(s.Ports), speed400, len(s.Ports))
+	fmt.Fprintf(&b, "UB ports: %d/%d UP\n", up, len(s.Ports))
+	speedKnown := 0
+	for _, p := range s.Ports {
+		if p.SpeedGbps > 0 {
+			speedKnown++
+		}
+	}
+	if speedKnown == 0 {
+		b.WriteString("Speed: unavailable\n")
+	} else {
+		fmt.Fprintf(&b, "Speed: %d/%d at >=400Gbps\n", speed400, speedKnown)
+	}
 	fmt.Fprintf(&b, "hrn5: %d/%d ACTIVE, LinkUp\n", hrnUp, len(s.HostPorts))
 	b.WriteString("Checkers:\n")
 	for _, checker := range result.Checkers {

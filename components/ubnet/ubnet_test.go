@@ -22,6 +22,7 @@ func TestFormatSummaryShowsUBOverviewAndCheckers(t *testing.T) {
 	}
 	text := formatSummary(&collector.Snapshot{Ports: ports, HostPorts: hosts}, result)
 	require.Contains(t, text, "UB ports: 136/136 UP")
+	require.Contains(t, text, "Speed: 136/136 at >=400Gbps")
 	require.Contains(t, text, "hrn5: 8/8")
 	require.Contains(t, text, "UBPortDown")
 	require.Contains(t, text, "PASS")
