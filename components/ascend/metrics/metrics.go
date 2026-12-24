@@ -119,7 +119,7 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		if state.Success {
 			v = 1
 		}
-		m.collection.SetMetric("collection_success", []string{source}, v)
+		m.collection.SetMetric("collection_success", []string{source}, finite(v))
 		// A source that failed or has never succeeded emits 0.
 		last := 0.0
 		if state.Success && !state.LastSuccess.IsZero() {

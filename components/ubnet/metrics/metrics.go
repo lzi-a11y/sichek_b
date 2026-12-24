@@ -109,7 +109,7 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		if p.LinkStatus == "UP" {
 			up = 1
 		}
-		m.port.SetMetric("port_up", labels, up)
+		m.port.SetMetric("port_up", labels, finite(up))
 		if sp := next[p.Key]; sp.speedGbps > 0 {
 			m.port.SetMetric("port_speed_gbps", labels, finite(float64(sp.speedGbps)))
 		}
@@ -127,7 +127,7 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		if p.State == "4: ACTIVE" && p.PhysState == "5: LinkUp" {
 			up = 1
 		}
-		m.hrn5.SetMetric("hrn5_up", []string{p.Name}, up)
+		m.hrn5.SetMetric("hrn5_up", []string{p.Name}, finite(up))
 		if p.RateGbps > 0 {
 			m.hrn5.SetMetric("hrn5_rate_gbps", []string{p.Name}, finite(float64(p.RateGbps)))
 		}
@@ -143,7 +143,7 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		if state.Success {
 			v = 1
 		}
-		m.collection.SetMetric("collection_success", []string{source}, v)
+		m.collection.SetMetric("collection_success", []string{source}, finite(v))
 		// A source that failed or has never succeeded emits 0.
 		last := 0.0
 		if state.Success && !state.LastSuccess.IsZero() {
