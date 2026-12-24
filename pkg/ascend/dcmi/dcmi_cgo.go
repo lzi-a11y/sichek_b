@@ -91,63 +91,21 @@ static int sichek_dcmi_port_stats(int id, uint32_t udie, uint32_t port, struct d
 static int sichek_dcmi_driver_health(unsigned int *v) { return REQUIRED(fn_driver_health) ? -8255 : fn_driver_health(v); }
 static int sichek_dcmi_version(char *v, unsigned int n) { return REQUIRED(fn_dcmi_version) ? -8255 : fn_dcmi_version(v, n); }
 static int sichek_dcmi_driver_version(char *v, unsigned int n) { return REQUIRED(fn_driver_version) ? -8255 : fn_driver_version(v, n); }
-#define SICHEK_PORT_STAT_COUNTERS 52
 static int sichek_fill_port_stats_counters(const struct dcmi_port_pkt_stats_info *v, unsigned long long *out, int n) {
-    if (n < SICHEK_PORT_STAT_COUNTERS) return -1;
     int i = 0;
-    out[i++] = v->ub_glb_ipv4_pkt_cnt_rx;
-    out[i++] = v->ub_glb_ipv6_pkt_cnt_rx;
-    out[i++] = v->unic_ipv4_pkt_cnt_rx;
-    out[i++] = v->unic_ipv6_pkt_cnt_rx;
-    out[i++] = v->ub_clan_pkt_cnt_rx;
-    out[i++] = v->ub_umoc_ctph_cnt_rx;
-    out[i++] = v->ub_umoc_ntph_cnt_rx;
-    out[i++] = v->ub_mem_pkt_cnt_rx;
-    out[i++] = v->unknown_pkt_cnt_rx;
-    out[i++] = v->drop_ind_cnt_rx;
-    out[i++] = v->err_ind_cnt_rx;
-    out[i++] = v->to_host_pkt_cnt_rx;
-    out[i++] = v->to_imp_pkt_cnt_rx;
-    out[i++] = v->to_mar_pkt_cnt_rx;
-    out[i++] = v->to_link_pkt_cnt_rx;
-    out[i++] = v->to_noc_pkt_cnt_rx;
-    out[i++] = v->route_err_cnt_rx;
-    out[i++] = v->out_err_cnt_rx;
-    out[i++] = v->length_err_cnt_rx;
-    out[i++] = v->rx_busi_flit_num;
-    out[i++] = v->rx_send_ack_flit;
-    out[i++] = v->ub_glb_ipv4_pkt_cnt_tx;
-    out[i++] = v->ub_glb_ipv6_pkt_cnt_tx;
-    out[i++] = v->unic_ipv4_pkt_cnt_tx;
-    out[i++] = v->unic_ipv6_pkt_cnt_tx;
-    out[i++] = v->ub_clan_pkt_cnt_tx;
-    out[i++] = v->ub_umoc_ctph_cnt_tx;
-    out[i++] = v->ub_umoc_ntph_cnt_tx;
-    out[i++] = v->ub_mem_pkt_cnt_tx;
-    out[i++] = v->unknown_pkt_cnt_tx;
-    out[i++] = v->drop_ind_cnt_tx;
-    out[i++] = v->err_ind_cnt_tx;
-    out[i++] = v->lpbk_ind_cnt_tx;
-    out[i++] = v->out_err_cnt_tx;
-    out[i++] = v->length_err_cnt_tx;
-    out[i++] = v->tx_busi_flit_num;
-    out[i++] = v->tx_recv_ack_flit;
-    out[i++] = v->retry_req_sum;
-    out[i++] = v->retry_ack_sum;
-    out[i++] = v->crc_error_sum;
-    out[i++] = v->core_mib_rxpausepkts;
-    out[i++] = v->core_mib_txpausepkts;
-    out[i++] = v->core_mib_rxpfcpkts;
-    out[i++] = v->core_mib_txpfcpkts;
-    out[i++] = v->core_mib_rxbadpkts;
-    out[i++] = v->core_mib_txbadpkts;
-    out[i++] = v->core_mib_rxbadoctets;
-    out[i++] = v->core_mib_txbadoctets;
-    out[i++] = v->rxdma_icrc_err_cnt_queue_0;
-    out[i++] = v->rxdma_icrc_err_cnt_queue_1;
-    out[i++] = v->rxdma_icrc_err_cnt_queue_2;
-    out[i++] = v->rxdma_icrc_err_cnt_queue_3;
+#define SICHEK_PORT_STAT_EMIT(idx, name) do { if (i >= n) return -1; out[i] = v->name; i++; } while (0);
+    SICHEK_PORT_STAT_COUNTERS(SICHEK_PORT_STAT_EMIT)
+#undef SICHEK_PORT_STAT_EMIT
     return i;
+}
+static int sichek_port_stat_counter_count(void) { return SICHEK_PORT_STAT_COUNTER_COUNT; }
+static const char *sichek_port_stat_counter_name(int idx) {
+    switch (idx) {
+#define SICHEK_PORT_STAT_NAME_CASE(i, name) case i: return #name;
+    SICHEK_PORT_STAT_COUNTERS(SICHEK_PORT_STAT_NAME_CASE)
+#undef SICHEK_PORT_STAT_NAME_CASE
+    default: return NULL;
+    }
 }
 static size_t sichek_sizeof_ecc(void) { return sizeof(struct dcmi_ecc_info); }
 static size_t sichek_sizeof_hbm(void) { return sizeof(struct dcmi_hbm_info); }
@@ -156,96 +114,37 @@ static size_t sichek_sizeof_port_stats(void) { return sizeof(struct dcmi_port_pk
 import "C"
 
 import (
-	"encoding/binary"
 	"fmt"
 	"unsafe"
 )
 
 type abiSizes struct{ ECC, HBM, PortStats uintptr }
 
-// portStatCounterNames lists every dcmi_port_pkt_stats_info counter field in
-// header order, between port_mode and reserved. It must mirror
-// sichek_fill_port_stats_counters in the C block above.
-var portStatCounterNames = []string{
-	"ub_glb_ipv4_pkt_cnt_rx",
-	"ub_glb_ipv6_pkt_cnt_rx",
-	"unic_ipv4_pkt_cnt_rx",
-	"unic_ipv6_pkt_cnt_rx",
-	"ub_clan_pkt_cnt_rx",
-	"ub_umoc_ctph_cnt_rx",
-	"ub_umoc_ntph_cnt_rx",
-	"ub_mem_pkt_cnt_rx",
-	"unknown_pkt_cnt_rx",
-	"drop_ind_cnt_rx",
-	"err_ind_cnt_rx",
-	"to_host_pkt_cnt_rx",
-	"to_imp_pkt_cnt_rx",
-	"to_mar_pkt_cnt_rx",
-	"to_link_pkt_cnt_rx",
-	"to_noc_pkt_cnt_rx",
-	"route_err_cnt_rx",
-	"out_err_cnt_rx",
-	"length_err_cnt_rx",
-	"rx_busi_flit_num",
-	"rx_send_ack_flit",
-	"ub_glb_ipv4_pkt_cnt_tx",
-	"ub_glb_ipv6_pkt_cnt_tx",
-	"unic_ipv4_pkt_cnt_tx",
-	"unic_ipv6_pkt_cnt_tx",
-	"ub_clan_pkt_cnt_tx",
-	"ub_umoc_ctph_cnt_tx",
-	"ub_umoc_ntph_cnt_tx",
-	"ub_mem_pkt_cnt_tx",
-	"unknown_pkt_cnt_tx",
-	"drop_ind_cnt_tx",
-	"err_ind_cnt_tx",
-	"lpbk_ind_cnt_tx",
-	"out_err_cnt_tx",
-	"length_err_cnt_tx",
-	"tx_busi_flit_num",
-	"tx_recv_ack_flit",
-	"retry_req_sum",
-	"retry_ack_sum",
-	"crc_error_sum",
-	"core_mib_rxpausepkts",
-	"core_mib_txpausepkts",
-	"core_mib_rxpfcpkts",
-	"core_mib_txpfcpkts",
-	"core_mib_rxbadpkts",
-	"core_mib_txbadpkts",
-	"core_mib_rxbadoctets",
-	"core_mib_txbadoctets",
-	"rxdma_icrc_err_cnt_queue_0",
-	"rxdma_icrc_err_cnt_queue_1",
-	"rxdma_icrc_err_cnt_queue_2",
-	"rxdma_icrc_err_cnt_queue_3",
+func portStatCounterCount() int { return int(C.sichek_port_stat_counter_count()) }
+
+func cPortStatCounterName(i int) (string, bool) {
+	name := C.sichek_port_stat_counter_name(C.int(i))
+	if name == nil {
+		return "", false
+	}
+	return C.GoString(name), true
 }
 
-func portStatCounterCount() int { return int(C.SICHEK_PORT_STAT_COUNTERS) }
+// portStatCounterNames is built from the header's X-macro list; it is the only
+// Go-side list of counter names.
+var portStatCounterNames = buildPortStatCounterNames()
 
-// decodePortStats extracts counter fields from the first 520 bytes of a
-// dcmi_port_pkt_stats_info image. The layout is little-endian on both amd64
-// and aarch64 targets.
-func decodePortStats(raw []byte) (PortPktStats, error) {
-	const statsSize = 520
-	if len(raw) < statsSize {
-		return PortPktStats{}, fmt.Errorf("port stats buffer too small: %d < %d", len(raw), statsSize)
-	}
-	counters := make(map[string]uint64, len(portStatCounterNames))
-	for i, name := range portStatCounterNames {
-		off := 8 + i*8
-		if off+8 > 424 {
-			return PortPktStats{}, fmt.Errorf("counter %s offset %d overlaps reserved", name, off)
+func buildPortStatCounterNames() []string {
+	n := portStatCounterCount()
+	names := make([]string, n)
+	for i := range names {
+		name, ok := cPortStatCounterName(i)
+		if !ok {
+			panic(fmt.Sprintf("dcmi: port stat counter %d has no ABI name", i))
 		}
-		counters[name] = binary.LittleEndian.Uint64(raw[off : off+8])
+		names[i] = name
 	}
-	return PortPktStats{
-		Mode:               int(int32(binary.LittleEndian.Uint32(raw[0:4]))),
-		CRCErrorSum:        counters["crc_error_sum"],
-		CoreMIBRxPFCPkts:   counters["core_mib_rxpfcpkts"],
-		RXDMAICRCErrQueue0: counters["rxdma_icrc_err_cnt_queue_0"],
-		Counters:           counters,
-	}, nil
+	return names
 }
 
 func currentABISizes() abiSizes {
@@ -264,29 +163,28 @@ func cStringBuffer(n int) (*C.char, []byte) {
 }
 
 func cInit() int { return int(C.sichek_dcmi_init()) }
-func decodeDeviceList(raw []int32, n, rc, max int) ([]int, int) {
+func decodeDeviceList(raw []int32, n, rc, max int) ([]int, error) {
 	if rc != 0 {
-		return nil, rc
+		return nil, &Error{Op: "device_list", Code: rc}
 	}
 	if n < 0 || n > max || n > len(raw) {
-		return nil, -8001
+		return nil, fmt.Errorf("device_list returned invalid count %d (max %d)", n, max)
 	}
 	out := make([]int, n)
 	for i := range out {
 		out[i] = int(raw[i])
 	}
-	return out, rc
+	return out, nil
 }
-func cDeviceList(max int) ([]int, int, int) {
+func cDeviceList(max int) ([]int, error) {
+	if max <= 0 {
+		return nil, fmt.Errorf("device_list max count must be positive, got %d", max)
+	}
 	ids := make([]C.int, max)
 	n := C.int(0)
 	rc := C.sichek_dcmi_device_list(&ids[0], &n, C.int(max))
-	raw := make([]int32, len(ids))
-	for i := range ids {
-		raw[i] = int32(ids[i])
-	}
-	idsOut, rcOut := decodeDeviceList(raw, int(n), int(rc), max)
-	return idsOut, int(n), rcOut
+	raw := unsafe.Slice((*int32)(unsafe.Pointer(&ids[0])), max)
+	return decodeDeviceList(raw, int(n), int(rc), max)
 }
 func cHealth(id int) (uint32, int) {
 	v := C.uint(0)
@@ -346,46 +244,39 @@ func cBoot(id int) (uint32, int) {
 	rc := C.sichek_dcmi_boot(C.int(id), &v)
 	return uint32(v), int(rc)
 }
-func cPortList(id int) ([]PortInfo, int, int) {
+func cPortList(id int) ([]PortInfo, error) {
 	n := C.int(0)
-	rc := C.sichek_dcmi_port_count(C.int(id), &n)
-	if rc != 0 {
-		return nil, int(n), int(rc)
+	if rc := C.sichek_dcmi_port_count(C.int(id), &n); rc != 0 {
+		return nil, &Error{Op: "port_list", Code: int(rc)}
 	}
 	if n < 0 || n > 128 {
-		return nil, int(n), -8001
+		return nil, fmt.Errorf("port_list returned invalid port count %d (max 128)", int(n))
 	}
 	ports := make([]C.struct_dcmi_port_info, int(n))
 	if n > 0 {
-		rc = C.sichek_dcmi_port_list(C.int(id), n, &ports[0])
+		if rc := C.sichek_dcmi_port_list(C.int(id), n, &ports[0]); rc != 0 {
+			return nil, &Error{Op: "port_list", Code: int(rc)}
+		}
 	}
 	out := make([]PortInfo, 0, len(ports))
-	if rc == 0 {
-		for i := range ports {
-			out = append(out, PortInfo{Mode: int(ports[i].port_mode), UDie: int(ports[i].udie_id), Port: int(ports[i].port_id)})
-		}
+	for i := range ports {
+		out = append(out, PortInfo{Mode: int(ports[i].port_mode), UDie: int(ports[i].udie_id), Port: int(ports[i].port_id)})
 	}
-	return out, int(n), int(rc)
+	return out, nil
 }
-func cPortStats(id, udie, port int) (PortPktStats, int) {
+func cPortStats(id, udie, port int) (PortPktStats, error) {
 	v := C.struct_dcmi_port_pkt_stats_info{}
-	rc := C.sichek_dcmi_port_stats(C.int(id), C.uint(udie), C.uint(port), &v)
-	if rc != 0 {
-		return PortPktStats{}, int(rc)
+	if rc := C.sichek_dcmi_port_stats(C.int(id), C.uint(udie), C.uint(port), &v); rc != 0 {
+		return PortPktStats{}, &Error{Op: "port_pkt_stats", Code: int(rc)}
 	}
-	var vals [C.SICHEK_PORT_STAT_COUNTERS]C.ulonglong
-	n := C.sichek_fill_port_stats_counters(&v, &vals[0], C.int(len(vals)))
+	var vals [C.SICHEK_PORT_STAT_COUNTER_COUNT]C.ulonglong
+	n := int(C.sichek_fill_port_stats_counters(&v, &vals[0], C.int(len(vals))))
+	if n != len(portStatCounterNames) {
+		return PortPktStats{}, fmt.Errorf("port_pkt_stats counter decode mismatch: filled %d, want %d", n, len(portStatCounterNames))
+	}
 	counters := make(map[string]uint64, len(portStatCounterNames))
-	if int(n) == len(portStatCounterNames) {
-		for i, name := range portStatCounterNames {
-			counters[name] = uint64(vals[i])
-		}
-	} else {
-		decoded, err := decodePortStats(unsafe.Slice((*byte)(unsafe.Pointer(&v)), int(unsafe.Sizeof(v))))
-		if err != nil {
-			return PortPktStats{}, -8001
-		}
-		counters = decoded.Counters
+	for i, name := range portStatCounterNames {
+		counters[name] = uint64(vals[i])
 	}
 	return PortPktStats{
 		Mode:               int(v.port_mode),
@@ -393,7 +284,7 @@ func cPortStats(id, udie, port int) (PortPktStats, int) {
 		CoreMIBRxPFCPkts:   counters["core_mib_rxpfcpkts"],
 		RXDMAICRCErrQueue0: counters["rxdma_icrc_err_cnt_queue_0"],
 		Counters:           counters,
-	}, int(rc)
+	}, nil
 }
 func cDriverHealth() (uint32, int) {
 	v := C.uint(0)

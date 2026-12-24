@@ -69,12 +69,7 @@ func (r *ExecRunner) Speed(ctx context.Context, device, udie, port int) (SpeedIn
 	if err != nil {
 		return SpeedInfo{}, err
 	}
-	v, err := parseSpeed(out, device, udie, port)
-	if err != nil {
-		return SpeedInfo{}, err
-	}
-	v.Device = device
-	return v, nil
+	return parseSpeed(out, device, udie, port)
 }
 func (r *ExecRunner) Version(ctx context.Context, device int) (VersionInfo, error) {
 	out, err := r.run(ctx, "-g", "-version", "-i", strconv.Itoa(device))

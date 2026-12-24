@@ -120,14 +120,7 @@ func (d *Dynamic) Close() {
 }
 func (d *Dynamic) Init() error { return wrap("init", cInit()) }
 func (d *Dynamic) DeviceList() ([]int, error) {
-	ids, n, rc := cDeviceList(256)
-	if err := wrap("device_list", rc); err != nil {
-		return nil, err
-	}
-	if ids == nil {
-		return nil, fmt.Errorf("device_list returned invalid count %d", n)
-	}
-	return ids, nil
+	return cDeviceList(256)
 }
 func (d *Dynamic) Health(id int) (uint32, error) { v, rc := cHealth(id); return v, wrap("health", rc) }
 func (d *Dynamic) ErrorCodes(id int) ([]uint64, error) {
@@ -167,18 +160,10 @@ func (d *Dynamic) BootStatus(id int) (uint32, error) {
 	return v, wrap("boot_status", rc)
 }
 func (d *Dynamic) PortList(id int) ([]PortInfo, error) {
-	ports, n, rc := cPortList(id)
-	if err := wrap("port_list", rc); err != nil {
-		return nil, err
-	}
-	if n < 0 || n > 128 {
-		return nil, fmt.Errorf("invalid port count %d", n)
-	}
-	return ports, nil
+	return cPortList(id)
 }
 func (d *Dynamic) PortPktStats(id, udie, port int) (PortPktStats, error) {
-	v, rc := cPortStats(id, udie, port)
-	return v, wrap("port_pkt_stats", rc)
+	return cPortStats(id, udie, port)
 }
 func (d *Dynamic) DriverHealth() (uint32, error) {
 	v, rc := cDriverHealth()

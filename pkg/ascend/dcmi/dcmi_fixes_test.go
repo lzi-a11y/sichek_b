@@ -1,7 +1,7 @@
 package dcmi
 
 import (
-	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,78 +13,88 @@ func TestDecodeDeviceListRejectsNegativeAndOutOfRangeCounts(t *testing.T) {
 		raw[i] = int32(i)
 	}
 	tests := []struct {
-		name    string
-		n, rc   int
-		max     int
-		wantIDs []int
-		wantRC  int
+		name     string
+		n, rc    int
+		max      int
+		raw      []int32
+		wantIDs  []int
+		wantErr  string
+		wantCode int
 	}{
-		{name: "negative count", n: -1, rc: 0, max: 256, wantIDs: nil, wantRC: -8001},
-		{name: "count exceeds max", n: 300, rc: 0, max: 256, wantIDs: nil, wantRC: -8001},
-		{name: "count exceeds buffer", n: 5, rc: 0, max: 4, wantIDs: nil, wantRC: -8001},
-		{name: "driver error propagated", n: 2, rc: -8008, max: 4, wantIDs: nil, wantRC: -8008},
-		{name: "valid rows", n: 2, rc: 0, max: 4, wantIDs: []int{0, 1}, wantRC: 0},
-		{name: "zero rows", n: 0, rc: 0, max: 4, wantIDs: []int{}, wantRC: 0},
+		{name: "negative count", n: -1, rc: 0, max: 256, wantErr: "device_list returned invalid count -1 (max 256)"},
+		{name: "count exceeds max", n: 300, rc: 0, max: 256, wantErr: "device_list returned invalid count 300 (max 256)"},
+		{name: "count exceeds buffer", n: 5, rc: 0, max: 4, wantErr: "device_list returned invalid count 5 (max 4)"},
+		{name: "driver error propagated", n: 2, rc: -8008, max: 4, wantCode: -8008},
+		{name: "valid rows", n: 2, rc: 0, max: 4, wantIDs: []int{0, 1}},
+		{name: "zero rows", n: 0, rc: 0, max: 4, wantIDs: []int{}},
+		{name: "count equals max", n: 4, rc: 0, max: 4, wantIDs: []int{0, 1, 2, 3}},
+		{name: "max zero with zero count", n: 0, rc: 0, max: 0, raw: []int32{}, wantIDs: []int{}},
+		{name: "max zero with positive count", n: 1, rc: 0, max: 0, raw: []int32{}, wantErr: "device_list returned invalid count 1 (max 0)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ids, rc := decodeDeviceList(raw, tc.n, tc.rc, tc.max)
-			require.Equal(t, tc.wantRC, rc)
-			if tc.wantIDs == nil {
-				require.Nil(t, ids)
-			} else {
-				require.Equal(t, tc.wantIDs, ids)
+			r := tc.raw
+			if r == nil {
+				r = raw
 			}
+			ids, err := decodeDeviceList(r, tc.n, tc.rc, tc.max)
+			if tc.wantCode != 0 {
+				var dcmiErr *Error
+				require.ErrorAs(t, err, &dcmiErr)
+				require.Equal(t, tc.wantCode, dcmiErr.Code)
+				require.Nil(t, ids)
+				return
+			}
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.Nil(t, ids)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantIDs, ids)
 		})
 	}
 }
 
-func TestPortStatCounterNamesMatchABI(t *testing.T) {
+func TestCDeviceListRejectsNonPositiveMax(t *testing.T) {
+	for _, max := range []int{0, -1} {
+		ids, err := cDeviceList(max)
+		require.Error(t, err)
+		require.Nil(t, ids)
+	}
+}
+
+func TestPortStatCounterNamesComeFromABI(t *testing.T) {
 	require.Len(t, portStatCounterNames, 52)
-	require.Equal(t, portStatCounterCount(), len(portStatCounterNames))
+	require.Equal(t, 52, portStatCounterCount())
+	_, ok := cPortStatCounterName(52)
+	require.False(t, ok)
+	_, ok = cPortStatCounterName(-1)
+	require.False(t, ok)
+
 	seen := map[string]bool{}
 	for _, name := range portStatCounterNames {
 		require.NotEmpty(t, name)
 		require.False(t, seen[name], "duplicate counter name %s", name)
 		seen[name] = true
 	}
-	for _, required := range []string{
-		"ub_glb_ipv4_pkt_cnt_rx",
-		"drop_ind_cnt_rx",
-		"retry_req_sum",
-		"crc_error_sum",
-		"core_mib_rxpfcpkts",
-		"rxdma_icrc_err_cnt_queue_0",
-		"rxdma_icrc_err_cnt_queue_3",
-	} {
-		require.True(t, seen[required], "missing counter %s", required)
-	}
+	// Pin a few positions so an accidental reordering is caught by the test
+	// suite even if the compile-time offset assertions are ever weakened.
+	require.Equal(t, "ub_glb_ipv4_pkt_cnt_rx", portStatCounterNames[0])
+	require.Equal(t, "drop_ind_cnt_rx", portStatCounterNames[9])
+	require.Equal(t, "retry_req_sum", portStatCounterNames[37])
+	require.Equal(t, "crc_error_sum", portStatCounterNames[39])
+	require.Equal(t, "core_mib_rxpfcpkts", portStatCounterNames[42])
+	require.Equal(t, "rxdma_icrc_err_cnt_queue_0", portStatCounterNames[48])
+	require.Equal(t, "rxdma_icrc_err_cnt_queue_3", portStatCounterNames[51])
 }
 
-func TestDecodePortStatsReadsEveryCounter(t *testing.T) {
-	raw := make([]byte, 520)
-	// port_mode sits at offset 0, counters start at offset 8, eight bytes each.
-	binary.LittleEndian.PutUint32(raw[0:4], 1)
-	for i, name := range portStatCounterNames {
-		off := 8 + i*8
-		require.LessOrEqual(t, off+8, 424, "counter %s would overlap reserved", name)
-		binary.LittleEndian.PutUint64(raw[off:off+8], uint64(i+1))
-	}
-	stats, err := decodePortStats(raw)
-	require.NoError(t, err)
-	require.Equal(t, 1, stats.Mode)
-	require.Len(t, stats.Counters, 52)
-	for i, name := range portStatCounterNames {
-		require.Equal(t, uint64(i+1), stats.Counters[name], "counter %s", name)
-	}
-	require.Equal(t, stats.Counters["crc_error_sum"], stats.CRCErrorSum)
-	require.Equal(t, stats.Counters["core_mib_rxpfcpkts"], stats.CoreMIBRxPFCPkts)
-	require.Equal(t, stats.Counters["rxdma_icrc_err_cnt_queue_0"], stats.RXDMAICRCErrQueue0)
-	require.NotContains(t, stats.Counters, "port_mode")
-	require.NotContains(t, stats.Counters, "reserved")
-
-	_, err = decodePortStats(raw[:519])
+func TestDecodeDeviceListDriverErrorIsDcmiError(t *testing.T) {
+	_, err := decodeDeviceList(nil, 0, -8255, 0)
 	require.Error(t, err)
+	var dcmiErr *Error
+	require.True(t, errors.As(err, &dcmiErr))
+	require.True(t, errors.Is(err, ErrUnsupported))
 }
 
 func TestMockMultiUtilAndStatsCounters(t *testing.T) {
