@@ -23,8 +23,7 @@ func newAscendCmd(use, short string, factory func(string, string, []string) (com
 		if !verbose {
 			logrus.SetLevel(logrus.ErrorLevel)
 		}
-		cfg, _ := spec.EnsureCfgFile(cfgFile)
-		sp, _ := spec.EnsureSpecFile(specFile)
+		cfg, sp := cfgFile, specFile
 		var list []string
 		if ignored != "" {
 			list = strings.Split(ignored, ",")
