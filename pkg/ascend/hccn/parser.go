@@ -66,6 +66,9 @@ func parseSpeed(data []byte) (SpeedInfo, error) {
 			continue
 		}
 		device, e1 := strconv.Atoi(f[0])
+		if e1 != nil {
+			continue
+		}
 		udie, e2 := strconv.Atoi(f[1])
 		port, e3 := strconv.Atoi(f[2])
 		speed, e4 := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(f[3], "G")))

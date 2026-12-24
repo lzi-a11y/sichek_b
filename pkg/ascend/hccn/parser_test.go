@@ -27,3 +27,10 @@ func TestParseSpeedAndToolErrors(t *testing.T) {
 	_, err = parseDevInfo([]byte("Invalid input"), 0)
 	require.Error(t, err)
 }
+
+func TestParseSpeedSkipsRenderedTableHeader(t *testing.T) {
+	data := []byte("+-----+------+------+-------+-----+-------+--------+\n| NPU | UDie | Port | Speed | Cap | Width | Status |\n+-----+------+------+-------+-----+-------+--------+\n| 0   | 1    | 0    | 400 G | X4  | X4    | normal |\n+-----+------+------+-------+-----+-------+--------+\n")
+	got, err := parseSpeed(data)
+	require.NoError(t, err)
+	require.Equal(t, SpeedInfo{Device: 0, UDie: 1, Port: 0, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, got)
+}

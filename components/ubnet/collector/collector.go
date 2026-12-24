@@ -91,6 +91,8 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	speedSuccess := true
+	speedAttempted := false
 	for _, id := range ids {
 		wg.Add(1)
 		go func(id int) {
@@ -114,6 +116,12 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 				}
 				if c.round%c.slowEvery == 0 {
 					speed, err := c.hccn.Speed(ctx, id, p.UDie, p.Port)
+					mu.Lock()
+					speedAttempted = true
+					if err != nil {
+						speedSuccess = false
+					}
+					mu.Unlock()
 					if err == nil {
 						snap.SpeedGbps = speed.SpeedGbps
 						snap.CapWidth = speed.CapWidth
@@ -134,6 +142,9 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	wg.Wait()
 	out.Collection["ports"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	if speedAttempted {
+		out.Collection["speed"] = CollectionState{Success: speedSuccess, LastSuccess: time.Now()}
+	}
 	return out, nil
 }
 func delta(now, prev map[string]uint64) map[string]uint64 {

@@ -26,8 +26,12 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 			up = 1
 		}
 		m.port.SetMetric("port_up", labels, up)
-		m.port.SetMetric("port_speed_gbps", labels, float64(p.SpeedGbps))
-		m.port.SetMetric("port_lane_width", labels, float64(p.Width))
+		if p.SpeedGbps > 0 {
+			m.port.SetMetric("port_speed_gbps", labels, float64(p.SpeedGbps))
+		}
+		if p.Width > 0 {
+			m.port.SetMetric("port_lane_width", labels, float64(p.Width))
+		}
 		for k, v := range p.Counters {
 			m.counters.SetMetric("port_counter", append(labels, k), float64(v))
 		}
