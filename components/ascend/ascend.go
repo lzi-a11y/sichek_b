@@ -218,6 +218,10 @@ func (c *component) GetTimeout() time.Duration {
 	}
 	return consts.CmdTimeout
 }
+
+// Update swaps the config and rebuilds the checker list. The collector (built
+// from the spec) and the CommonService checkTimeout are fixed at construction
+// and only take effect on restart.
 func (c *component) Update(cfg common.ComponentUserConfig) error {
 	v, ok := cfg.(*config.AscendUserConfig)
 	if !ok {

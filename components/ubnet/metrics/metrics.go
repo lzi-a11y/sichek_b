@@ -134,7 +134,9 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		// Port counters are exported as collected: the error-class narrowing
 		// applies to NIC counters only.
 		for k, v := range p.Counters {
-			m.counters.SetMetric("port_counter", append(labels, k), finite(float64(v)))
+			// labels has len 3 / cap 3, so appending never writes into it;
+			// the full slice expression states that intent to the reader.
+			m.counters.SetMetric("port_counter", append(labels[:3:3], k), finite(float64(v)))
 		}
 	}
 	for _, p := range s.HostPorts {

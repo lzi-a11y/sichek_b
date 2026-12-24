@@ -18,6 +18,7 @@ package collector
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/scitix/sichek/components/ubnet/config"
@@ -178,17 +179,19 @@ func (e errorHCCN) Version(_ context.Context, _ int) (hccn.VersionInfo, error) {
 	return hccn.VersionInfo{}, nil
 }
 
+// countingHCCN counts calls atomically: DevInfo and Speed run from per-device
+// goroutines, so plain ints would race as soon as a test uses several devices.
 type countingHCCN struct {
-	devCalls   int
-	speedCalls int
+	devCalls   atomic.Int64
+	speedCalls atomic.Int64
 }
 
 func (f *countingHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
-	f.devCalls++
+	f.devCalls.Add(1)
 	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
 }
 func (f *countingHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
-	f.speedCalls++
+	f.speedCalls.Add(1)
 	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
 }
 func (f *countingHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
@@ -215,10 +218,10 @@ func TestSpeedSweepCadence(t *testing.T) {
 			}
 			seen := 0
 			for round := 1; round <= 5; round++ {
-				before := runner.speedCalls
+				before := runner.speedCalls.Load()
 				_, err := c.Collect(context.Background())
 				require.NoError(t, err)
-				if runner.speedCalls > before {
+				if runner.speedCalls.Load() > before {
 					require.True(t, want[round], "speed ran on unexpected round %d", round)
 					seen++
 				} else {
@@ -237,15 +240,15 @@ func TestResampleOnlyReadsCountersAndComputesDelta(t *testing.T) {
 	c := New(m, runner, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}, 1)
 	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
-	devCalls, speedCalls := runner.devCalls, runner.speedCalls
+	devCalls, speedCalls := runner.devCalls.Load(), runner.speedCalls.Load()
 	firstRound := c.round
 
 	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 17}
 	stats.values = map[string]uint64{"rx_crc_errors": 9}
 	second, err := c.Resample(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, devCalls, runner.devCalls)
-	require.Equal(t, speedCalls, runner.speedCalls)
+	require.Equal(t, devCalls, runner.devCalls.Load())
+	require.Equal(t, speedCalls, runner.speedCalls.Load())
 	require.Equal(t, firstRound, c.round)
 	require.Equal(t, uint64(17), second.Ports[0].Counters["crc_error_sum"])
 	require.Equal(t, uint64(7), second.Ports[0].CounterDelta["crc_error_sum"])

@@ -233,6 +233,11 @@ func (c *component) GetTimeout() time.Duration {
 	}
 	return consts.UbnetCmdTimeout
 }
+
+// Update swaps the config and rebuilds the checker list. The slow-sweep
+// cadence (slowEvery), the hccn.Runner timeout/parallelism and the
+// CommonService checkTimeout are fixed at construction and only take effect
+// on restart.
 func (c *component) Update(cfg common.ComponentUserConfig) error {
 	v, ok := cfg.(*config.UbnetUserConfig)
 	if !ok {
@@ -283,7 +288,10 @@ func formatSummary(s *collector.Snapshot, result *common.Result, minSpeedGbps in
 		if strings.EqualFold(p.LinkStatus, "UP") {
 			up++
 		}
-		if p.SpeedGbps >= minSpeedGbps {
+		// An unknown speed (0, e.g. no sweep yet) is never "OK", not even
+		// when the spec has no minimum: it would inflate the numerator over
+		// the known-speed count.
+		if p.SpeedGbps > 0 && p.SpeedGbps >= minSpeedGbps {
 			speedOK++
 		}
 	}

@@ -26,8 +26,7 @@ import (
 const MetricPrefix = "sichek_ascend"
 
 // finite maps NaN and ±Inf to 0. Every numeric value written to a gauge goes
-// through it so a corrupted reading can never poison a Prometheus scrape (or
-// a json.Marshal of the snapshot).
+// through it so a corrupted reading can never poison a Prometheus scrape.
 func finite(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0

@@ -30,7 +30,6 @@ import (
 	"github.com/scitix/sichek/components/ubnet/checker"
 	"github.com/scitix/sichek/components/ubnet/collector"
 	"github.com/scitix/sichek/components/ubnet/config"
-	ubmetrics "github.com/scitix/sichek/components/ubnet/metrics"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
 	"github.com/scitix/sichek/pkg/ascend/hccn"
@@ -99,13 +98,27 @@ func TestHealthCheckWithInitErrReportsCriticalWithoutGoError(t *testing.T) {
 
 func TestFormatSummaryUsesSpecSpeedThreshold(t *testing.T) {
 	result := &common.Result{Checkers: []*common.CheckerResult{{Name: "ub_speed", ErrorName: "UBPortSpeedDegraded", Status: "normal", Level: "info"}}}
-	ports := []collector.PortSnapshot{{LinkStatus: "UP", SpeedGbps: 200}, {LinkStatus: "UP", SpeedGbps: 400}}
-	text := formatSummary(&collector.Snapshot{Ports: ports}, result, 200)
-	require.Contains(t, text, "Speed: 2/2 at >=200Gbps")
-	require.NotContains(t, text, "400Gbps")
-
-	text = formatSummary(&collector.Snapshot{Ports: ports}, result, 400)
-	require.Contains(t, text, "Speed: 1/2 at >=400Gbps")
+	known := []collector.PortSnapshot{{LinkStatus: "UP", SpeedGbps: 200}, {LinkStatus: "UP", SpeedGbps: 400}}
+	for _, tc := range []struct {
+		name     string
+		ports    []collector.PortSnapshot
+		minSpeed int
+		want     string
+		notWant  string
+	}{
+		{"both at or above threshold", known, 200, "Speed: 2/2 at >=200Gbps", "400Gbps"},
+		{"one below threshold", known, 400, "Speed: 1/2 at >=400Gbps", ""},
+		{"unknown speed is not OK when the spec has no minimum", []collector.PortSnapshot{{LinkStatus: "UP", SpeedGbps: 400}, {LinkStatus: "UP"}}, 0, "Speed: 1/1 at >=0Gbps", ""},
+		{"no known speed", []collector.PortSnapshot{{LinkStatus: "UP"}}, 400, "Speed: unavailable", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := formatSummary(&collector.Snapshot{Ports: tc.ports}, result, tc.minSpeed)
+			require.Contains(t, text, tc.want)
+			if tc.notWant != "" {
+				require.NotContains(t, text, tc.notWant)
+			}
+		})
+	}
 }
 
 func TestSlowEveryFromConfig(t *testing.T) {
@@ -426,10 +439,6 @@ func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
 func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
 	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 0)
-	// ApplyDefaults turns EnableMetrics back on for a nil/partial section, so
-	// the component needs a metrics instance: nothing else in this package
-	// exports ubnet metrics, so the registration happens once.
-	comp.metrics = ubmetrics.New()
 	comp.started.Store(true)
 	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameUbnet, time.Second, comp.HealthCheck)
 	defer comp.Stop()
@@ -439,6 +448,18 @@ func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	require.NotPanics(t, func() {
 		require.NoError(t, comp.Update(&config.UbnetUserConfig{}))
 	})
+	comp.cfgMutex.RLock()
+	require.NotNil(t, comp.cfg.Ubnet, "ApplyDefaults fills the nil section")
+	require.True(t, comp.cfg.Ubnet.EnableMetrics, "ApplyDefaults enables metrics")
+	require.Len(t, comp.checkers, 7)
+	comp.cfgMutex.RUnlock()
+	// Metrics are enabled by ApplyDefaults, but this test has no Metrics
+	// instance and must not register into the global Prometheus registry
+	// (that would panic on a repeat run in the same test binary): turn the
+	// export off before driving HealthCheck.
+	comp.cfgMutex.Lock()
+	comp.cfg.Ubnet.EnableMetrics = false
+	comp.cfgMutex.Unlock()
 	var res *common.Result
 	var err error
 	require.NotPanics(t, func() {
@@ -450,10 +471,6 @@ func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	require.NotPanics(t, func() {
 		require.Equal(t, 30*time.Second, comp.GetTimeout())
 	})
-	comp.cfgMutex.RLock()
-	require.NotNil(t, comp.cfg.Ubnet)
-	require.Len(t, comp.checkers, 7)
-	comp.cfgMutex.RUnlock()
 
 	// GetTimeout keeps a nil section safe even if one reaches the component.
 	comp.cfgMutex.Lock()

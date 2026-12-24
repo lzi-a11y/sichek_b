@@ -29,7 +29,6 @@ import (
 	"github.com/scitix/sichek/components/ascend/checker"
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
-	ascmetrics "github.com/scitix/sichek/components/ascend/metrics"
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
@@ -199,7 +198,11 @@ func TestPrintInfoWithoutSnapshotPrintsCheckerReason(t *testing.T) {
 
 func TestNewComponentWiringWithMissingDCMILibrary(t *testing.T) {
 	t.Setenv("SICHEK_ASCEND_DCMI_PATH", filepath.Join(t.TempDir(), "nonexistent", "libdcmi.so"))
-	comp, err := newComponent("", "", nil)
+	// Pass an explicit config file: an empty path falls back to the host's
+	// /var/sichek/config/default_user_config.yaml, which would make this test
+	// depend on machine state. Metrics stay off so nothing registers globally.
+	cfgPath := writeAscendTestConfig(t, "ascend:\n  enable: false\n  enable_metrics: false\n")
+	comp, err := newComponent(cfgPath, "", nil)
 	require.NoError(t, err)
 	require.NotNil(t, comp)
 	require.Error(t, comp.initErr)
@@ -239,6 +242,14 @@ func captureStdout(t *testing.T, fn func()) string {
 	fn()
 	_ = w.Close()
 	return <-done
+}
+
+// writeAscendTestConfig writes body to a temp config file and returns its path.
+func writeAscendTestConfig(t *testing.T, body string) string {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o644))
+	return cfgPath
 }
 
 func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
@@ -331,10 +342,6 @@ func TestUpdateRebuildsCheckersAndIsRaceFree(t *testing.T) {
 func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
 	comp := newTestComponent(t, d, 0)
-	// ApplyDefaults turns EnableMetrics back on for a nil/partial section, so
-	// the component needs a metrics instance: nothing else in this package
-	// exports ascend metrics, so the registration happens once.
-	comp.metrics = ascmetrics.New()
 	comp.started.Store(true)
 	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameAscend, time.Second, comp.HealthCheck)
 	defer comp.Stop()
@@ -344,6 +351,18 @@ func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	require.NotPanics(t, func() {
 		require.NoError(t, comp.Update(&config.AscendUserConfig{}))
 	})
+	comp.cfgMutex.RLock()
+	require.NotNil(t, comp.cfg.Ascend, "ApplyDefaults fills the nil section")
+	require.True(t, comp.cfg.Ascend.EnableMetrics, "ApplyDefaults enables metrics")
+	require.Len(t, comp.checkers, 8)
+	comp.cfgMutex.RUnlock()
+	// Metrics are enabled by ApplyDefaults, but this test has no Metrics
+	// instance and must not register into the global Prometheus registry
+	// (that would panic on a repeat run in the same test binary): turn the
+	// export off before driving HealthCheck.
+	comp.cfgMutex.Lock()
+	comp.cfg.Ascend.EnableMetrics = false
+	comp.cfgMutex.Unlock()
 	var res *common.Result
 	var err error
 	require.NotPanics(t, func() {
@@ -355,10 +374,6 @@ func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 	require.NotPanics(t, func() {
 		require.Equal(t, 30*time.Second, comp.GetTimeout())
 	})
-	comp.cfgMutex.RLock()
-	require.NotNil(t, comp.cfg.Ascend)
-	require.Len(t, comp.checkers, 8)
-	comp.cfgMutex.RUnlock()
 
 	// GetTimeout keeps a nil section safe even if one reaches the component.
 	comp.cfgMutex.Lock()
