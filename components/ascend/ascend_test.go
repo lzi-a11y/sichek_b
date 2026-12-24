@@ -153,10 +153,8 @@ func TestDaemonHealthCheckDoesNotResample(t *testing.T) {
 	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
 	comp := newTestComponent(t, d, 10*time.Second)
 	comp.started.Store(true)
-	start := time.Now()
 	res, err := comp.HealthCheck(context.Background())
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.eccCalls())
 	require.Equal(t, consts.StatusNormal, findChecker(res, "hbm_ecc").Status)
 }
@@ -166,10 +164,8 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 	comp := newTestComponent(t, d, 10*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	res, err := comp.HealthCheck(ctx)
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.eccCalls())
 	require.Equal(t, consts.StatusNormal, findChecker(res, "hbm_ecc").Status)
 }

@@ -240,37 +240,117 @@ func TestResampleOnlyReadsCountersAndComputesDelta(t *testing.T) {
 	require.False(t, second.Time.Before(first.Time))
 }
 
-func TestResampleReadFailureKeepsValuesWithZeroDelta(t *testing.T) {
+func TestResampleReadFailureKeepsPreviousDeltaAndBaseline(t *testing.T) {
+	m := &failingPortDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 0}}}}
+	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 0}}
+	runner := &countingHCCN{}
+	c := New(m, runner, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	// Second sample: delta 5 for both port and host counters.
+	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 5}
+	stats.values = map[string]uint64{"rx_crc_errors": 5}
+	second, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), second.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(5), second.HostPorts[0].CounterDelta["rx_crc_errors"])
+
+	// Resample with both re-reads failing: counters and deltas stay at the
+	// previously observed values; the stored baseline is not disturbed.
+	m.fail = true
+	stats.err = errors.New("ethtool failed")
+	resampled, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Len(t, resampled.Ports, 1)
+	require.Equal(t, uint64(5), resampled.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(5), resampled.Ports[0].CounterDelta["crc_error_sum"])
+	require.Len(t, resampled.HostPorts, 1)
+	require.Equal(t, uint64(5), resampled.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(5), resampled.HostPorts[0].CounterDelta["rx_crc_errors"])
+
+	// Next successful Collect computes against the last successful sample
+	// (5 -> 12 gives 7, not 12 and not 2).
+	m.fail = false
+	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 12}
+	stats.err = nil
+	stats.values = map[string]uint64{"rx_crc_errors": 12}
+	third, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, uint64(12), third.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(7), third.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(12), third.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(7), third.HostPorts[0].CounterDelta["rx_crc_errors"])
+	require.Equal(t, 0, third.StaleRounds)
+}
+
+func TestResampleWhenInFlightReturnsUnchangedSnapshot(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0}}}}
+	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0"}}}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 0, first.StaleRounds)
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	got, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.Stale)
+	require.Equal(t, 0, got.StaleRounds)
+	c.mu.Lock()
+	require.Equal(t, 0, c.staleRounds)
+	c.inFlight = false
+	c.mu.Unlock()
+	fresh, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, fresh.Stale)
+	require.Equal(t, 0, fresh.StaleRounds)
+}
+
+func TestResampleWithoutBaselineReturnsError(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0}}}}
+	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
+	got, err := c.Resample(context.Background())
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.Contains(t, err.Error(), "no baseline snapshot")
+	// The in-flight guard must not mask the missing baseline either.
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	got, err = c.Resample(context.Background())
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.Contains(t, err.Error(), "no baseline snapshot")
+}
+
+func TestCloneDeepCopiesCounterMaps(t *testing.T) {
 	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}
 	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 4}}
 	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
-	_, err := c.Collect(context.Background())
+	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
+	require.Equal(t, uint64(10), first.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(4), first.HostPorts[0].Counters["rx_crc_errors"])
 
-	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 20}
-	stats.err = errors.New("ethtool failed")
-	second, err := c.Resample(context.Background())
-	require.NoError(t, err)
-	require.Len(t, second.Ports, 1)
-	require.Equal(t, uint64(20), second.Ports[0].Counters["crc_error_sum"])
-	require.Equal(t, uint64(10), second.Ports[0].CounterDelta["crc_error_sum"])
-	require.Len(t, second.HostPorts, 1)
-	require.Equal(t, uint64(4), second.HostPorts[0].Counters["rx_crc_errors"])
-	require.Equal(t, uint64(0), second.HostPorts[0].CounterDelta["rx_crc_errors"])
-}
+	// Mutating the returned snapshot must not reach the collector's last snapshot.
+	first.Ports[0].Counters["crc_error_sum"] = 999
+	first.Ports[0].CounterDelta["crc_error_sum"] = 999
+	first.HostPorts[0].Counters["rx_crc_errors"] = 999
+	first.HostPorts[0].CounterDelta["rx_crc_errors"] = 999
 
-func TestResamplePortReadFailureKeepsValuesWithZeroDelta(t *testing.T) {
-	m := &failingPortDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}}
-	c := New(m, fakeHCCN{}, fakeSysfs{}, &mutableStats{values: map[string]uint64{}}, &config.UbnetSpec{HRN5Count: 1}, 10)
-	_, err := c.Collect(context.Background())
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	stale, err := c.Collect(context.Background())
 	require.NoError(t, err)
-
-	m.fail = true
-	second, err := c.Resample(context.Background())
-	require.NoError(t, err)
-	require.Len(t, second.Ports, 1)
-	require.Equal(t, uint64(10), second.Ports[0].Counters["crc_error_sum"])
-	require.Equal(t, uint64(0), second.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(10), stale.Ports[0].Counters["crc_error_sum"])
+	require.NotEqual(t, uint64(999), stale.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(4), stale.HostPorts[0].Counters["rx_crc_errors"])
+	require.NotEqual(t, uint64(999), stale.HostPorts[0].CounterDelta["rx_crc_errors"])
+	c.mu.Lock()
+	c.inFlight = false
+	c.mu.Unlock()
 }
 
 type failingPortDCMI struct {
@@ -283,19 +363,6 @@ func (f *failingPortDCMI) PortPktStats(id, udie, port int) (dcmi.PortPktStats, e
 		return dcmi.PortPktStats{}, errors.New("pkt stats unavailable")
 	}
 	return f.Mock.PortPktStats(id, udie, port)
-}
-
-func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
-	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0}}}}
-	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0"}}}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
-	_, err := c.Collect(context.Background())
-	require.NoError(t, err)
-	c.mu.Lock()
-	c.inFlight = true
-	c.mu.Unlock()
-	got, err := c.Resample(context.Background())
-	require.NoError(t, err)
-	require.True(t, got.Stale)
 }
 
 func TestCollectorSingleCardPortListFailureRecordedOnDevice(t *testing.T) {

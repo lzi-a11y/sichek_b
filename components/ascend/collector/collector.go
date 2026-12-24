@@ -60,26 +60,27 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 // Resample re-reads only the ECC counters of the already-collected devices and
 // recomputes their deltas against the baseline stored by Collect. It is used
 // by one-shot mode to get a non-zero delta window without repeating the slow
-// DCMI calls (health, telemetry, versions). A resample does not advance the
-// collection round and keeps the same in-flight guard as Collect.
+// DCMI calls (health, telemetry, versions). Devices[i].Errors and Collection
+// keep the first round's state; only ECC and its delta are refreshed, and Time
+// advances only when at least one device's ECC read succeeded. A resample does
+// not advance the collection round and keeps the same in-flight guard as
+// Collect: when a round is in flight the last snapshot is returned unchanged.
 func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
+	if c.last == nil {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("ascend resample: no baseline snapshot")
+	}
 	if c.inFlight {
-		if c.last == nil {
-			c.mu.Unlock()
-			return nil, fmt.Errorf("ascend collection already in flight")
-		}
 		out := clone(c.last)
-		out.Stale = true
-		c.staleRounds++
-		out.StaleRounds = c.staleRounds
 		c.mu.Unlock()
 		return out, nil
 	}
 	c.inFlight = true
+	base := clone(c.last)
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); c.inFlight = false; c.mu.Unlock() }()
-	out := clone(c.last)
+	out := base
 	if ctx.Err() != nil {
 		return out, nil
 	}
@@ -88,6 +89,7 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 		previous[d.Device] = d
 	}
 	newDeltas := make([]ECCDelta, len(out.Devices))
+	succeeded := make([]bool, len(out.Devices))
 	var wg sync.WaitGroup
 	for i, dev := range out.Devices {
 		wg.Add(1)
@@ -105,11 +107,17 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 			ecc := dcmiECC{v.Enabled, v.SingleBit, v.DoubleBit, v.TotalSingleBit, v.TotalDoubleBit, v.SingleBitIsolatedPages, v.DoubleBitIsolatedPages}
 			out.Devices[i].ECC = &ecc
 			newDeltas[i] = *c.updateECCDelta(id, v)
+			succeeded[i] = true
 		}(i, dev.ID)
 	}
 	wg.Wait()
 	out.ECCDelta = newDeltas
-	out.Time = time.Now()
+	for _, ok := range succeeded {
+		if ok {
+			out.Time = time.Now()
+			break
+		}
+	}
 	return out, nil
 }
 func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {

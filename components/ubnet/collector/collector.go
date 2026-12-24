@@ -212,25 +212,25 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 // already-enumerated devices and host ports, then recomputes their deltas
 // against the baselines stored by Collect. It skips DevInfo, Speed and all
 // enumeration, does not advance the collection round, and keeps the same
-// in-flight guard as Collect.
+// in-flight guard as Collect: when a round is in flight the last snapshot is
+// returned unchanged (not marked stale). A source whose re-read fails keeps
+// its previous counters and delta, and the stored baseline is left untouched.
 func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
+	if c.last == nil {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("ubnet resample: no baseline snapshot")
+	}
 	if c.inFlight {
-		if c.last == nil {
-			c.mu.Unlock()
-			return nil, fmt.Errorf("ubnet collection already in flight")
-		}
 		out := clone(c.last)
-		out.Stale = true
-		c.staleRounds++
-		out.StaleRounds = c.staleRounds
 		c.mu.Unlock()
 		return out, nil
 	}
 	c.inFlight = true
+	base := clone(c.last)
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); c.inFlight = false; c.mu.Unlock() }()
-	out := clone(c.last)
+	out := base
 	if ctx.Err() != nil {
 		return out, nil
 	}
@@ -238,11 +238,7 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 		h := &out.HostPorts[i]
 		counters, err := c.stats.Stats(ctx, h.Netdev)
 		c.mu.Lock()
-		if err != nil || counters == nil {
-			for k := range h.CounterDelta {
-				h.CounterDelta[k] = 0
-			}
-		} else {
+		if err == nil && counters != nil {
 			h.Counters = copyCounters(counters)
 			h.CounterDelta = delta(h.Counters, c.previousNic[h.Netdev])
 			c.previousNic[h.Netdev] = copyCounters(h.Counters)
@@ -260,9 +256,6 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if err != nil {
-				for k := range p.CounterDelta {
-					p.CounterDelta[k] = 0
-				}
 				return
 			}
 			if len(stats.Counters) > 0 {
@@ -321,8 +314,18 @@ func clone(in *Snapshot) *Snapshot {
 	}
 	out := *in
 	out.Devices = append([]DeviceSnapshot(nil), in.Devices...)
-	out.Ports = append([]PortSnapshot(nil), in.Ports...)
-	out.HostPorts = append([]HostPortSnapshot(nil), in.HostPorts...)
+	out.Ports = make([]PortSnapshot, len(in.Ports))
+	for i, p := range in.Ports {
+		p.Counters = copyCounters(p.Counters)
+		p.CounterDelta = copyCounters(p.CounterDelta)
+		out.Ports[i] = p
+	}
+	out.HostPorts = make([]HostPortSnapshot, len(in.HostPorts))
+	for i, h := range in.HostPorts {
+		h.Counters = copyCounters(h.Counters)
+		h.CounterDelta = copyCounters(h.CounterDelta)
+		out.HostPorts[i] = h
+	}
 	out.Collection = map[string]CollectionState{}
 	for k, v := range in.Collection {
 		out.Collection[k] = v

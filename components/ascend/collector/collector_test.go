@@ -265,7 +265,7 @@ func TestResampleOnlyReadsECCAndComputesDelta(t *testing.T) {
 	require.False(t, second.Time.Before(first.Time))
 }
 
-func TestResampleKeepsPreviousECCDeltaWhenECCReadFails(t *testing.T) {
+func TestResampleKeepsPreviousECCDeltaAndTimeWhenECCReadFails(t *testing.T) {
 	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 3}}}
 	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
 	first, err := c.Collect(context.Background())
@@ -277,6 +277,47 @@ func TestResampleKeepsPreviousECCDeltaWhenECCReadFails(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, second.ECCDelta, 1)
 	require.Equal(t, first.ECCDelta[0], second.ECCDelta[0])
+	// Nothing was re-read, so the snapshot must not look fresher than its data.
+	require.Equal(t, first.Time, second.Time)
+}
+
+func TestResampleAdvancesTimeWhenAnyECCSucceeds(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 3}}}
+	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	mock.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 4}
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.True(t, second.Time.After(first.Time))
+}
+
+func TestMakeResampleAfterFailedResampleKeepsBaseline(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 0}}}
+	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	mock.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 5}
+	r1, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 5, r1.ECCDelta[0].TotalDoubleBitDelta)
+
+	// A failed resample keeps the delta entry from the last snapshot (the first
+	// Collect's baseline) and does not disturb the stored ECC baseline.
+	mock.Errors = map[string]error{"ecc:0": errors.New("ecc unavailable")}
+	r2, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.True(t, r2.ECCDelta[0].Baseline)
+	require.EqualValues(t, 0, r2.ECCDelta[0].TotalDoubleBitDelta)
+
+	// Next successful resample still diffs against the last successful sample
+	// (5 -> 12 gives 7, not 12 and not 0).
+	mock.Errors = nil
+	mock.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 12}
+	r3, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.EqualValues(t, 7, r3.ECCDelta[0].TotalDoubleBitDelta)
 }
 
 func TestResampleCancelledContextReturnsFirstSnapshot(t *testing.T) {
@@ -296,18 +337,44 @@ func TestResampleCancelledContextReturnsFirstSnapshot(t *testing.T) {
 	require.Equal(t, first.ECCDelta, second.ECCDelta)
 }
 
-func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
+func TestResampleWhenInFlightReturnsUnchangedSnapshot(t *testing.T) {
 	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}
 	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
-	_, err := c.Collect(context.Background())
+	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
+	require.Equal(t, 0, first.StaleRounds)
 	c.mu.Lock()
 	c.inFlight = true
 	c.mu.Unlock()
 	got, err := c.Resample(context.Background())
 	require.NoError(t, err)
-	require.True(t, got.Stale)
-	require.Equal(t, 1, got.StaleRounds)
+	require.False(t, got.Stale)
+	require.Equal(t, 0, got.StaleRounds)
+	c.mu.Lock()
+	require.Equal(t, 0, c.staleRounds)
+	c.inFlight = false
+	c.mu.Unlock()
+	fresh, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, fresh.Stale)
+	require.Equal(t, 0, fresh.StaleRounds)
+}
+
+func TestResampleWithoutBaselineReturnsError(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}
+	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
+	got, err := c.Resample(context.Background())
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.Contains(t, err.Error(), "no baseline snapshot")
+	// The in-flight guard must not mask the missing baseline either.
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	got, err = c.Resample(context.Background())
+	require.Error(t, err)
+	require.Nil(t, got)
+	require.Contains(t, err.Error(), "no baseline snapshot")
 }
 
 type paddedVersionDCMI struct{ *dcmi.Mock }

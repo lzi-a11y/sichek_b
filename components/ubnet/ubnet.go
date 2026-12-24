@@ -96,11 +96,9 @@ func slowEveryRounds(slow, query time.Duration) int {
 	if slow <= 0 || query <= 0 {
 		return 1
 	}
-	n := int((slow + query - 1) / query)
-	if n < 1 {
-		return 1
-	}
-	return n
+	// (slow-1)/query + 1 equals ceil(slow/query) without risking overflow for a
+	// slow interval near math.MaxInt64.
+	return int((slow-1)/query + 1)
 }
 
 func collectionFailedResult(err error) *common.Result {
@@ -232,12 +230,18 @@ func (c *component) PrintInfo(info common.Info, result *common.Result, summary b
 	pass := !(result.Status == consts.StatusAbnormal && result.Level != consts.LevelInfo)
 	if summary {
 		utils.PrintTitle("UBNet", "-")
-		if s, ok := info.(*collector.Snapshot); ok {
+		if s, ok := info.(*collector.Snapshot); ok && s != nil {
 			threshold := 0
 			if c.spec != nil {
 				threshold = c.spec.MinSpeedGbps
 			}
 			fmt.Print(formatSummary(s, result, threshold))
+		} else {
+			// No snapshot (DCMI init failure or collector error): still print
+			// the checker results so the user sees why the run failed.
+			var b strings.Builder
+			writeCheckerResults(&b, result)
+			fmt.Print(b.String())
 		}
 	}
 	return pass
@@ -273,19 +277,23 @@ func formatSummary(s *collector.Snapshot, result *common.Result, minSpeedGbps in
 	}
 	fmt.Fprintf(&b, "hrn5: %d/%d ACTIVE, LinkUp\n", hrnUp, len(s.HostPorts))
 	b.WriteString("Checkers:\n")
+	writeCheckerResults(&b, result)
+	return b.String()
+}
+
+func writeCheckerResults(b *strings.Builder, result *common.Result) {
 	for _, checker := range result.Checkers {
 		status := "PASS"
 		if checker.Status == consts.StatusAbnormal {
 			status = strings.ToUpper(checker.Level)
 		}
-		fmt.Fprintf(&b, "  %-28s %-8s", checker.ErrorName, status)
+		fmt.Fprintf(b, "  %-28s %-8s", checker.ErrorName, status)
 		if checker.Device != "" {
-			fmt.Fprintf(&b, " device=%s", checker.Device)
+			fmt.Fprintf(b, " device=%s", checker.Device)
 		}
 		if checker.Detail != "" {
-			fmt.Fprintf(&b, " %s", checker.Detail)
+			fmt.Fprintf(b, " %s", checker.Detail)
 		}
 		b.WriteByte('\n')
 	}
-	return b.String()
 }

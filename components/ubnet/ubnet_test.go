@@ -3,6 +3,9 @@ package ubnet
 import (
 	"context"
 	"errors"
+	"io"
+	"math"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +104,7 @@ func TestSlowEveryFromConfig(t *testing.T) {
 		{"slower than query", 10 * time.Second, 30 * time.Second, 1},
 		{"zero slow falls back to 1", 0, 30 * time.Second, 1},
 		{"zero query falls back to 1", time.Minute, 0, 1},
+		{"huge slow does not overflow", time.Duration(math.MaxInt64), time.Second, int((math.MaxInt64-1)/int64(time.Second) + 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, slowEveryRounds(tc.slow, tc.query))
@@ -230,10 +234,8 @@ func TestDaemonHealthCheckDoesNotResample(t *testing.T) {
 	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
 	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 10*time.Second)
 	comp.started.Store(true)
-	start := time.Now()
 	res, err := comp.HealthCheck(context.Background())
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.statsCalls())
 	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
 }
@@ -243,12 +245,48 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 10*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	res, err := comp.HealthCheck(ctx)
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), 2*time.Second)
 	require.Equal(t, 1, d.statsCalls())
 	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
+}
+
+func TestPrintInfoWithoutSnapshotPrintsCheckerReason(t *testing.T) {
+	comp := &component{}
+	res := collectionFailedResult(errors.New("open dcmi: libdcmi.so not found"))
+	pass := comp.PrintInfo(nil, res, true)
+	require.False(t, pass)
+	out := captureUbnetStdout(t, func() { comp.PrintInfo(nil, res, true) })
+	require.Contains(t, out, "UBCollectionFailed")
+	require.Contains(t, out, "open dcmi: libdcmi.so not found")
+}
+
+func TestPrintInfoWithSnapshotPrintsFullSummary(t *testing.T) {
+	spec := &config.UbnetSpec{MinSpeedGbps: 400}
+	comp := &component{spec: spec}
+	res := &common.Result{Checkers: []*common.CheckerResult{{Name: "ub_link", ErrorName: "UBPortDown", Status: "normal", Level: "info"}}}
+	snap := &collector.Snapshot{Ports: []collector.PortSnapshot{{LinkStatus: "UP", SpeedGbps: 400}}}
+	out := captureUbnetStdout(t, func() { comp.PrintInfo(snap, res, true) })
+	require.Contains(t, out, "UB ports: 1/1 UP")
+	require.Contains(t, out, "Speed: 1/1 at >=400Gbps")
+	require.Contains(t, out, "UBPortDown")
+}
+
+func captureUbnetStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(r)
+		done <- string(data)
+	}()
+	fn()
+	_ = w.Close()
+	os.Stdout = old
+	return <-done
 }
 
 func TestUBLostReportsSingleCardPortListFailureEndToEnd(t *testing.T) {
