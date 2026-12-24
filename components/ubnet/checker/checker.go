@@ -12,6 +12,82 @@ import (
 	"github.com/scitix/sichek/consts"
 )
 
+// errorFields are the UB port counters judged by ub_errors. Counters that are
+// not error indicators (drop, loopback, retry, DMA ICRC, PFC) are excluded.
+var errorFields = []string{
+	"crc_error_sum",
+	"route_err_cnt_rx",
+	"out_err_cnt_rx",
+	"length_err_cnt_rx",
+	"err_ind_cnt_rx",
+	"out_err_cnt_tx",
+	"length_err_cnt_tx",
+	"core_mib_rxbadpkts",
+	"core_mib_txbadpkts",
+	"core_mib_rxbadoctets",
+	"core_mib_txbadoctets",
+}
+
+var pfcFields = []string{
+	"core_mib_rxpfcpkts",
+	"core_mib_txpfcpkts",
+	"core_mib_rxpausepkts",
+	"core_mib_txpausepkts",
+}
+
+var nicErrorFields = []string{
+	"rx_errors",
+	"tx_errors",
+	"rx_crc_errors",
+	"rx_missed_errors",
+	"rx_frame_errors",
+	"rx_fifo_errors",
+	"rx_length_errors",
+	"rx_over_errors",
+	"mac_rx_fcs_err_pkt_num",
+	"mac_rx_sym_err_pkt_num",
+	"mac_tx_err_all_pkt_num",
+	"netdev_tx_timeout",
+	"link_down_events_phy",
+}
+
+func portName(k collector.PortKey) string {
+	return fmt.Sprintf("%d/%d/%d", k.Device, k.UDie, k.Port)
+}
+func normal(name, errorName string) *common.CheckerResult {
+	return &common.CheckerResult{Name: name, ErrorName: errorName, Status: consts.StatusNormal, Level: consts.LevelInfo}
+}
+func raise(r *common.CheckerResult, level, device, detail string) {
+	if consts.LevelPriority[level] > consts.LevelPriority[r.Level] {
+		r.Level = level
+	}
+	if level != consts.LevelInfo {
+		r.Status = consts.StatusAbnormal
+	}
+	if device != "" && !containsEntry(r.Device, device) {
+		if r.Device == "" {
+			r.Device = device
+		} else {
+			r.Device = r.Device + "," + device
+		}
+	}
+	if detail != "" {
+		if r.Detail == "" {
+			r.Detail = detail
+		} else {
+			r.Detail += "; " + detail
+		}
+	}
+}
+func containsEntry(list, item string) bool {
+	for _, s := range strings.Split(list, ",") {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
 type ubLinkChecker struct{}
 
 func NewUBLinkChecker() common.Checker { return &ubLinkChecker{} }
@@ -22,21 +98,35 @@ func (c *ubLinkChecker) Check(_ context.Context, data any) (*common.CheckerResul
 		return nil, fmt.Errorf("expected ubnet snapshot")
 	}
 	r := normal(c.Name(), "UBPortDown")
+	devInfoOK := map[int]bool{}
+	for _, d := range s.Devices {
+		devInfoOK[d.ID] = d.DevInfoOK
+	}
 	var down []string
+	total := 0
 	for _, p := range s.Ports {
-		if strings.ToUpper(p.LinkStatus) != "UP" {
-			down = append(down, fmt.Sprintf("%d/%d/%d", p.Key.Device, p.Key.UDie, p.Key.Port))
+		if ok, known := devInfoOK[p.Key.Device]; known && !ok {
+			continue
 		}
-	}
-	if len(down) > 0 {
-		r.Status = consts.StatusAbnormal
-		r.Level = consts.LevelWarning
-		if len(down) >= 2 {
-			r.Level = consts.LevelCritical
+		total++
+		if p.LinkStatus == "" || strings.EqualFold(p.LinkStatus, "UP") {
+			continue
 		}
-		r.Device = strings.Join(down, ",")
-		r.Detail = fmt.Sprintf("%d UB ports are down", len(down))
+		down = append(down, portName(p.Key))
 	}
+	if len(down) == 0 {
+		return r, nil
+	}
+	level := consts.LevelWarning
+	detail := fmt.Sprintf("%d UB ports are down", len(down))
+	if len(down) >= 2 {
+		level = consts.LevelCritical
+	}
+	if total > 0 && len(down) >= total {
+		level = consts.LevelCritical
+		detail = fmt.Sprintf("%d UB ports are down: all ports down (switch side?)", len(down))
+	}
+	raise(r, level, strings.Join(down, ","), detail)
 	return r, nil
 }
 
@@ -52,28 +142,19 @@ func (c *ubSpeedChecker) Check(_ context.Context, data any) (*common.CheckerResu
 	r := normal(c.Name(), "UBPortSpeedDegraded")
 	min := c.spec.MinSpeedGbps
 	for _, p := range s.Ports {
+		name := portName(p.Key)
 		if p.SpeedStatus != "" && p.SpeedStatus != "normal" || p.SpeedGbps > 0 && p.SpeedGbps < min {
-			r.Status = consts.StatusAbnormal
-			r.Level = consts.LevelCritical
-			r.Device = strconv.Itoa(p.Key.Device)
-			r.Detail = fmt.Sprintf("port %d/%d speed=%d status=%s", p.Key.UDie, p.Key.Port, p.SpeedGbps, p.SpeedStatus)
-			return r, nil
+			raise(r, consts.LevelCritical, name, fmt.Sprintf("port %d/%d speed=%d status=%s", p.Key.UDie, p.Key.Port, p.SpeedGbps, p.SpeedStatus))
 		}
 		if p.CapWidth > 0 && p.Width > 0 && p.Width < p.CapWidth {
-			r.Status = consts.StatusAbnormal
-			r.Level = consts.LevelWarning
-			r.Device = strconv.Itoa(p.Key.Device)
-			r.Detail = "UB port lane width is below capability"
-			return r, nil
+			raise(r, consts.LevelWarning, name, fmt.Sprintf("port %d/%d lane width %d below capability %d", p.Key.UDie, p.Key.Port, p.Width, p.CapWidth))
 		}
 	}
 	return r, nil
 }
-func normal(name, errorName string) *common.CheckerResult {
-	return &common.CheckerResult{Name: name, ErrorName: errorName, Status: consts.StatusNormal, Level: consts.LevelInfo}
-}
+
 func NewCheckers(spec *config.UbnetSpec) []common.Checker {
-	return []common.Checker{&ubLostChecker{spec: spec}, NewUBLinkChecker(), NewUBSpeedChecker(spec), &ubErrorsChecker{}, &ubPFCChecker{spec: spec}, &ubNICChecker{}, &ubCollectChecker{}}
+	return []common.Checker{&ubLostChecker{spec: spec}, NewUBLinkChecker(), NewUBSpeedChecker(spec), &ubErrorsChecker{spec: spec}, &ubPFCChecker{spec: spec}, &ubNICChecker{}, &ubCollectChecker{}}
 }
 
 type ubLostChecker struct{ spec *config.UbnetSpec }
@@ -86,32 +167,41 @@ func (c *ubLostChecker) Check(_ context.Context, data any) (*common.CheckerResul
 	}
 	r := normal(c.Name(), "UBDeviceLost")
 	if c.spec.HRN5Count > 0 && len(s.HostPorts) < c.spec.HRN5Count {
-		r.Status = consts.StatusAbnormal
-		r.Level = consts.LevelCritical
-		r.Detail = fmt.Sprintf("expected %d hrn5 ports, found %d", c.spec.HRN5Count, len(s.HostPorts))
-		return r, nil
+		raise(r, consts.LevelCritical, "node", fmt.Sprintf("expected %d hrn5 ports, found %d", c.spec.HRN5Count, len(s.HostPorts)))
+	}
+	if c.spec.PortsPerDevice > 0 {
+		for _, d := range s.Devices {
+			if d.PortListOK && d.PortCount != c.spec.PortsPerDevice {
+				raise(r, consts.LevelCritical, strconv.Itoa(d.ID), fmt.Sprintf("device %d has %d ports, expected %d", d.ID, d.PortCount, c.spec.PortsPerDevice))
+			}
+		}
+	}
+	if c.spec.HRN5Count > 0 && len(s.Ports) == 0 {
+		raise(r, consts.LevelCritical, "node", "no UB ports found")
 	}
 	return r, nil
 }
 
-type ubErrorsChecker struct{}
+type ubErrorsChecker struct{ spec *config.UbnetSpec }
 
 func (*ubErrorsChecker) Name() string { return "ub_errors" }
-func (*ubErrorsChecker) Check(_ context.Context, data any) (*common.CheckerResult, error) {
+func (c *ubErrorsChecker) Check(_ context.Context, data any) (*common.CheckerResult, error) {
 	s, ok := data.(*collector.Snapshot)
 	if !ok {
 		return nil, fmt.Errorf("expected ubnet snapshot")
 	}
 	r := normal("ub_errors", "UBPortErrors")
 	for _, p := range s.Ports {
-		for name, v := range p.CounterDelta {
-			if v > 0 && name != "core_mib_rxpfcpkts" {
-				r.Status = consts.StatusAbnormal
-				r.Level = consts.LevelWarning
-				r.Device = fmt.Sprintf("%d/%d/%d", p.Key.Device, p.Key.UDie, p.Key.Port)
-				r.Detail = name + " increased"
-				return r, nil
+		for _, name := range errorFields {
+			v := p.CounterDelta[name]
+			if v == 0 {
+				continue
 			}
+			level := consts.LevelWarning
+			if c.spec != nil && c.spec.UBErrorCriticalDelta > 0 && v > c.spec.UBErrorCriticalDelta {
+				level = consts.LevelCritical
+			}
+			raise(r, level, portName(p.Key), fmt.Sprintf("%s increased by %d", name, v))
 		}
 	}
 	return r, nil
@@ -130,13 +220,9 @@ func (c *ubPFCChecker) Check(_ context.Context, data any) (*common.CheckerResult
 		return r, nil
 	}
 	for _, p := range s.Ports {
-		for _, name := range []string{"core_mib_rxpfcpkts", "core_mib_txpfcpkts"} {
-			if p.CounterDelta[name] > 0 {
-				r.Status = consts.StatusAbnormal
-				r.Level = consts.LevelWarning
-				r.Device = fmt.Sprintf("%d/%d/%d", p.Key.Device, p.Key.UDie, p.Key.Port)
-				r.Detail = name + " increased"
-				return r, nil
+		for _, name := range pfcFields {
+			if v := p.CounterDelta[name]; v > 0 {
+				raise(r, consts.LevelWarning, portName(p.Key), fmt.Sprintf("%s increased by %d", name, v))
 			}
 		}
 	}
@@ -154,10 +240,12 @@ func (*ubNICChecker) Check(_ context.Context, data any) (*common.CheckerResult, 
 	r := normal("ub_nic", "UBNicAbnormal")
 	for _, p := range s.HostPorts {
 		if p.State != "4: ACTIVE" || p.PhysState != "5: LinkUp" || p.OperState == "down" || p.OperState == "lowerlayerdown" {
-			r.Status = consts.StatusAbnormal
-			r.Level = consts.LevelCritical
-			r.Device = p.Name
-			return r, nil
+			raise(r, consts.LevelCritical, p.Name, fmt.Sprintf("state=%s phys_state=%s oper_state=%s", p.State, p.PhysState, p.OperState))
+		}
+		for _, name := range nicErrorFields {
+			if v := p.CounterDelta[name]; v > 0 {
+				raise(r, consts.LevelWarning, p.Name, fmt.Sprintf("%s increased by %d", name, v))
+			}
 		}
 	}
 	return r, nil
@@ -172,19 +260,20 @@ func (*ubCollectChecker) Check(_ context.Context, data any) (*common.CheckerResu
 		return nil, fmt.Errorf("expected ubnet snapshot")
 	}
 	r := normal("collect", "UBCollectionFailed")
-	if s.Stale {
-		r.Status = consts.StatusAbnormal
-		r.Level = consts.LevelCritical
-		r.Detail = "collector returned stale snapshot"
-		return r, nil
-	}
 	for source, state := range s.Collection {
 		if !state.Success {
-			r.Status = consts.StatusAbnormal
-			r.Level = consts.LevelCritical
-			r.Detail = source + ": " + state.Error
-			return r, nil
+			raise(r, consts.LevelCritical, "", source+": "+state.Error)
 		}
+	}
+	if s.Stale {
+		if s.StaleRounds > 3 {
+			raise(r, consts.LevelCritical, "", fmt.Sprintf("stale for %d rounds", s.StaleRounds))
+		} else if s.StaleRounds > 0 {
+			raise(r, consts.LevelInfo, "", fmt.Sprintf("stale for %d rounds", s.StaleRounds))
+		}
+	}
+	if len(s.HostPorts) == 0 {
+		raise(r, consts.LevelCritical, "", "sysfs returned no hrn5 ports")
 	}
 	return r, nil
 }

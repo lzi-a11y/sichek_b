@@ -27,24 +27,26 @@ func (ethtoolStats) Stats(ctx context.Context, name string) (map[string]uint64, 
 }
 
 type Collector struct {
-	dcmi      dcmi.Interface
-	hccn      hccn.Runner
-	sysfs     Sysfs
-	stats     StatsReader
-	spec      *config.UbnetSpec
-	mu        sync.Mutex
-	inFlight  bool
-	last      *Snapshot
-	previous  map[PortKey]map[string]uint64
-	round     int
-	slowEvery int
+	dcmi        dcmi.Interface
+	hccn        hccn.Runner
+	sysfs       Sysfs
+	stats       StatsReader
+	spec        *config.UbnetSpec
+	mu          sync.Mutex
+	inFlight    bool
+	last        *Snapshot
+	staleRounds int
+	previous    map[PortKey]map[string]uint64
+	previousNic map[string]map[string]uint64
+	round       int
+	slowEvery   int
 }
 
 func New(d dcmi.Interface, h hccn.Runner, s Sysfs, stats StatsReader, spec *config.UbnetSpec) *Collector {
 	if stats == nil {
 		stats = ethtoolStats{}
 	}
-	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, slowEvery: 10, round: 9}
+	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, previousNic: map[string]map[string]uint64{}, slowEvery: 10, round: 9}
 }
 func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
@@ -55,6 +57,8 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 		}
 		out := clone(c.last)
 		out.Stale = true
+		c.staleRounds++
+		out.StaleRounds = c.staleRounds
 		c.mu.Unlock()
 		return out, nil
 	}
@@ -65,7 +69,15 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	out, err := c.collectOnce(ctx)
 	c.mu.Lock()
 	if err == nil {
+		out.StaleRounds = 0
 		c.last = clone(out)
+		c.staleRounds = 0
+	} else if c.last != nil {
+		fallback := clone(c.last)
+		fallback.Stale = true
+		c.staleRounds++
+		fallback.StaleRounds = c.staleRounds
+		out = fallback
 	}
 	c.mu.Unlock()
 	return out, err
@@ -81,7 +93,17 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	for _, host := range hosts {
 		h := HostPortSnapshot{Name: host.Name, State: host.State, PhysState: host.PhysState, Rate: host.Rate, LinkLayer: host.LinkLayer, Netdev: host.Netdev}
 		h.OperState, _ = c.sysfs.NetdevState(host.Netdev)
-		h.Counters, _ = c.stats.Stats(ctx, host.Netdev)
+		counters, statsErr := c.stats.Stats(ctx, host.Netdev)
+		c.mu.Lock()
+		if statsErr != nil || counters == nil {
+			h.Counters = map[string]uint64{}
+			h.CounterDelta = map[string]uint64{}
+		} else {
+			h.Counters = copyCounters(counters)
+			h.CounterDelta = delta(h.Counters, c.previousNic[host.Netdev])
+			c.previousNic[host.Netdev] = copyCounters(h.Counters)
+		}
+		c.mu.Unlock()
 		out.HostPorts = append(out.HostPorts, h)
 	}
 	ids, err := c.dcmi.DeviceList()
@@ -89,29 +111,62 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		out.Collection["ports"] = CollectionState{Error: err.Error()}
 		return out, nil
 	}
+	if len(ids) == 0 && c.spec != nil && c.spec.HRN5Count > 0 {
+		out.Collection["ports"] = CollectionState{Error: "DCMI enumerated 0 devices"}
+		return out, nil
+	}
+	out.Devices = make([]DeviceSnapshot, len(ids))
+	devicePorts := make([][]PortSnapshot, len(ids))
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	speedSuccess := true
 	speedAttempted := false
-	for _, id := range ids {
+	for i, id := range ids {
 		wg.Add(1)
-		go func(id int) {
+		go func(i, id int) {
 			defer wg.Done()
-			ports, _ := c.dcmi.PortList(id)
-			dev, _ := c.hccn.DevInfo(ctx, id)
+			dev := DeviceSnapshot{ID: id}
+			ports, portErr := c.dcmi.PortList(id)
+			if portErr != nil {
+				dev.Errors = append(dev.Errors, "port_list: "+portErr.Error())
+			} else {
+				dev.PortListOK = true
+			}
+			info, devInfoErr := c.hccn.DevInfo(ctx, id)
+			if devInfoErr != nil {
+				dev.Errors = append(dev.Errors, "dev_info: "+devInfoErr.Error())
+			} else {
+				dev.DevInfoOK = true
+			}
+			var snaps []PortSnapshot
 			for _, p := range ports {
 				if p.Mode != 0 {
 					continue
 				}
+				dev.PortCount++
 				stats, statsErr := c.dcmi.PortPktStats(id, p.UDie, p.Port)
-				snap := PortSnapshot{Key: PortKey{id, p.UDie, p.Port}, Mode: p.Mode, Counters: map[string]uint64{"crc_error_sum": stats.CRCErrorSum, "core_mib_rxpfcpkts": stats.CoreMIBRxPFCPkts, "rxdma_icrc_err_cnt_queue_0": stats.RXDMAICRCErrQueue0}}
+				snap := PortSnapshot{Key: PortKey{id, p.UDie, p.Port}, Mode: p.Mode}
 				if statsErr != nil {
 					snap.Counters = map[string]uint64{}
+					snap.CounterDelta = map[string]uint64{}
+				} else {
+					if len(stats.Counters) > 0 {
+						snap.Counters = copyCounters(stats.Counters)
+					} else {
+						snap.Counters = map[string]uint64{"crc_error_sum": stats.CRCErrorSum, "core_mib_rxpfcpkts": stats.CoreMIBRxPFCPkts, "rxdma_icrc_err_cnt_queue_0": stats.RXDMAICRCErrQueue0}
+					}
+					c.mu.Lock()
+					prev := c.previous[snap.Key]
+					snap.CounterDelta = delta(snap.Counters, prev)
+					c.previous[snap.Key] = copyCounters(snap.Counters)
+					c.mu.Unlock()
 				}
-				for _, link := range dev.Ports {
-					if link.UDie == p.UDie && link.Port == p.Port {
-						snap.LinkStatus = link.LinkStatus
-						snap.SpeedAbilityGbps = link.SpeedAbilityGbps
+				if devInfoErr == nil {
+					for _, link := range info.Ports {
+						if link.UDie == p.UDie && link.Port == p.Port {
+							snap.LinkStatus = link.LinkStatus
+							snap.SpeedAbilityGbps = link.SpeedAbilityGbps
+						}
 					}
 				}
 				if c.round%c.slowEvery == 0 {
@@ -129,30 +184,48 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 						snap.SpeedStatus = speed.Status
 					}
 				}
-				c.mu.Lock()
-				prev := c.previous[snap.Key]
-				snap.CounterDelta = delta(snap.Counters, prev)
-				c.previous[snap.Key] = copyCounters(snap.Counters)
-				c.mu.Unlock()
-				mu.Lock()
-				out.Ports = append(out.Ports, snap)
-				mu.Unlock()
+				snaps = append(snaps, snap)
 			}
-		}(id)
+			out.Devices[i] = dev
+			devicePorts[i] = snaps
+		}(i, id)
 	}
 	wg.Wait()
-	out.Collection["ports"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	for _, snaps := range devicePorts {
+		out.Ports = append(out.Ports, snaps...)
+	}
+	out.Collection["ports"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.PortListOK }), "port enumeration failed")
+	out.Collection["link"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.DevInfoOK }), "dev_info read failed")
 	if speedAttempted {
 		out.Collection["speed"] = CollectionState{Success: speedSuccess, LastSuccess: time.Now()}
 	}
 	return out, nil
+}
+
+// collectionState marks a collection source failed only when every enumerated
+// device failed it; a single-device failure stays visible in DeviceSnapshot.
+func collectionState(total, failed int, prefix string) CollectionState {
+	if total > 0 && failed >= total {
+		return CollectionState{Error: fmt.Sprintf("%s on %d/%d devices", prefix, failed, total)}
+	}
+	return CollectionState{Success: true, LastSuccess: time.Now()}
+}
+func countDevices(devices []DeviceSnapshot, pred func(DeviceSnapshot) bool) int {
+	n := 0
+	for _, d := range devices {
+		if pred(d) {
+			n++
+		}
+	}
+	return n
 }
 func delta(now, prev map[string]uint64) map[string]uint64 {
 	out := map[string]uint64{}
 	for k, v := range now {
 		if old, ok := prev[k]; ok && v >= old {
 			out[k] = v - old
-		} else if !ok {
+		} else {
+			// First sample or counter reset: no countable delta.
 			out[k] = 0
 		}
 	}
@@ -170,6 +243,7 @@ func clone(in *Snapshot) *Snapshot {
 		return nil
 	}
 	out := *in
+	out.Devices = append([]DeviceSnapshot(nil), in.Devices...)
 	out.Ports = append([]PortSnapshot(nil), in.Ports...)
 	out.HostPorts = append([]HostPortSnapshot(nil), in.HostPorts...)
 	out.Collection = map[string]CollectionState{}

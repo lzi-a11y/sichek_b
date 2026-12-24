@@ -33,6 +33,7 @@ type component struct {
 	checkers    []common.Checker
 	metrics     *ubmetrics.Metrics
 	dcmi        dcmi.Interface
+	initErr     error
 	cacheMtx    sync.RWMutex
 	cacheBuffer []*common.Result
 	cacheInfo   []common.Info
@@ -61,37 +62,73 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 	if err != nil {
 		return nil, err
 	}
-	d, err := dcmi.Open("")
-	if err != nil {
-		return nil, err
-	}
-	if err = d.Init(); err != nil {
-		d.Close()
-		return nil, err
-	}
 	runner := hccn.NewRunner("", cfg.Ubnet.HCCNTimeout.Duration, cfg.Ubnet.HCCNMaxParallel)
 	checks := checker.NewCheckers(spec)
 	ctx, cancel := context.WithCancel(context.Background())
-	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, collector: collector.New(d, runner, sysfs.NewReader(""), nil, spec), checkers: checks, metrics: ubmetrics.New(), dcmi: d, cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize)}
+	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ubmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize)}
+	// A missing or broken DCMI library must not prevent constructing the
+	// component: HealthCheck reports it as a Critical collection result so CLI
+	// prints FAIL and the daemon publishes a result instead of going silent.
+	d, err := dcmi.Open("")
+	if err != nil {
+		comp.initErr = fmt.Errorf("open dcmi: %w", err)
+	} else if err = d.Init(); err != nil {
+		d.Close()
+		comp.initErr = fmt.Errorf("init dcmi: %w", err)
+	} else {
+		comp.dcmi = d
+		comp.collector = collector.New(d, runner, sysfs.NewReader(""), nil, spec)
+	}
 	comp.service = common.NewCommonService(ctx, cfg, consts.ComponentNameUbnet, comp.GetTimeout(), comp.HealthCheck)
 	return comp, nil
 }
+func collectionFailedResult(err error) *common.Result {
+	checkerResult := &common.CheckerResult{
+		Name:      "collect",
+		ErrorName: "UBCollectionFailed",
+		Status:    consts.StatusAbnormal,
+		Level:     consts.LevelCritical,
+		Detail:    err.Error(),
+	}
+	return &common.Result{
+		Item:     consts.ComponentNameUbnet,
+		Status:   consts.StatusAbnormal,
+		Level:    consts.LevelCritical,
+		Checkers: []*common.CheckerResult{checkerResult},
+		Time:     time.Now(),
+	}
+}
 func (c *component) Name() string { return consts.ComponentNameUbnet }
 func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
+	if c.initErr != nil {
+		result := collectionFailedResult(c.initErr)
+		c.storeResult(result, nil)
+		return result, nil
+	}
 	info, err := c.collector.Collect(ctx)
 	if err != nil {
-		return nil, err
+		result := collectionFailedResult(err)
+		c.storeResult(result, info)
+		return result, nil
 	}
 	if c.cfg.Ubnet.EnableMetrics {
 		c.metrics.Export(info)
 	}
 	result := common.Check(ctx, c.Name(), info, c.checkers)
+	c.storeResult(result, info)
+	return result, nil
+}
+
+func (c *component) storeResult(result *common.Result, info common.Info) {
 	c.cacheMtx.Lock()
 	c.cacheBuffer[c.currIndex] = result
-	c.cacheInfo[c.currIndex] = info
+	var cachedInfo common.Info
+	if snapshot, ok := info.(*collector.Snapshot); ok && snapshot != nil {
+		cachedInfo = snapshot
+	}
+	c.cacheInfo[c.currIndex] = cachedInfo
 	c.currIndex = (c.currIndex + 1) % len(c.cacheBuffer)
 	c.cacheMtx.Unlock()
-	return result, nil
 }
 func (c *component) CacheResults() ([]*common.Result, error) {
 	c.cacheMtx.RLock()
@@ -122,8 +159,14 @@ func (c *component) LastInfo() (common.Info, error) {
 	return c.cacheInfo[i], nil
 }
 func (c *component) Start() <-chan *common.Result { return c.service.Start() }
-func (c *component) Stop() error                  { c.cancel(); c.dcmi.Close(); return c.service.Stop() }
-func (c *component) Status() bool                 { return c.service.Status() }
+func (c *component) Stop() error {
+	c.cancel()
+	if c.dcmi != nil {
+		c.dcmi.Close()
+	}
+	return c.service.Stop()
+}
+func (c *component) Status() bool { return c.service.Status() }
 func (c *component) GetTimeout() time.Duration {
 	if c.cfg.Ubnet.QueryInterval.Duration > 0 {
 		return c.cfg.Ubnet.QueryInterval.Duration

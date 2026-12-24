@@ -10,16 +10,199 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func upPort(id, device, udie, port int) collector.PortSnapshot {
+	return collector.PortSnapshot{Key: collector.PortKey{Device: device, UDie: udie, Port: port}, LinkStatus: "UP"}
+}
+func downPort(device, udie, port int) collector.PortSnapshot {
+	return collector.PortSnapshot{Key: collector.PortKey{Device: device, UDie: udie, Port: port}, LinkStatus: "DOWN"}
+}
+
 func TestUBLinkCheckerLevelsByDownPortCount(t *testing.T) {
-	checker := NewUBLinkChecker()
-	got, err := checker.Check(context.Background(), &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0, UDie: 0, Port: 1}, LinkStatus: "DOWN"}}})
+	c := NewUBLinkChecker()
+	ctx := context.Background()
+	down1 := collector.Snapshot{Ports: []collector.PortSnapshot{upPort(0, 0, 0, 0), downPort(0, 0, 1)}}
+	got, err := c.Check(ctx, &down1)
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
 	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Equal(t, "0/0/1", got.Device)
+
+	down2 := collector.Snapshot{Ports: []collector.PortSnapshot{upPort(0, 0, 0, 0), downPort(0, 0, 1), downPort(0, 0, 2)}}
+	got, err = c.Check(ctx, &down2)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "0/0/1,0/0/2", got.Device)
+
+	allDown := collector.Snapshot{Ports: []collector.PortSnapshot{downPort(0, 0, 0), downPort(0, 0, 1)}}
+	got, err = c.Check(ctx, &allDown)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Detail, "all ports down (switch side?)")
 }
+
+func TestUBLinkCheckerIgnoresEmptyStatusAndFailedDevInfo(t *testing.T) {
+	c := NewUBLinkChecker()
+	s := &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, DevInfoOK: false}, {ID: 1, DevInfoOK: true}},
+		Ports: []collector.PortSnapshot{
+			{Key: collector.PortKey{Device: 0, UDie: 0, Port: 0}}, // dev_info failed, no status
+			upPort(1, 1, 0, 0),
+		},
+	}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+
+	// Only a device with DevInfoOK=false: no status reported must not be down.
+	s2 := &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, DevInfoOK: false}},
+		Ports:   []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}}},
+	}
+	got, err = c.Check(context.Background(), s2)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+}
+
 func TestUBSpeedCheckerRejectsDegradedWidth(t *testing.T) {
 	checker := NewUBSpeedChecker(&config.UbnetSpec{MinSpeedGbps: 400})
 	got, err := checker.Check(context.Background(), &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}, SpeedGbps: 200, CapWidth: 4, Width: 4, SpeedStatus: "normal"}}})
 	require.NoError(t, err)
 	require.Equal(t, consts.LevelCritical, got.Level)
+}
+
+func TestUBSpeedCheckerCriticalWinsOverEarlierWidthWarning(t *testing.T) {
+	c := NewUBSpeedChecker(&config.UbnetSpec{MinSpeedGbps: 400})
+	s := &collector.Snapshot{Ports: []collector.PortSnapshot{
+		{Key: collector.PortKey{Device: 0, UDie: 0, Port: 1}, SpeedGbps: 400, CapWidth: 4, Width: 2, SpeedStatus: "normal"},
+		{Key: collector.PortKey{Device: 1, UDie: 0, Port: 2}, SpeedGbps: 200, CapWidth: 4, Width: 4, SpeedStatus: "normal"},
+	}}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Device, "0/0/1")
+	require.Contains(t, got.Device, "1/0/2")
+}
+
+func TestUBLostCheckerDetectsMissingPortsPerDevice(t *testing.T) {
+	c := NewCheckers(&config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 2})
+	lost := c[0]
+	s := &collector.Snapshot{
+		HostPorts: []collector.HostPortSnapshot{{Name: "hrn5_0"}},
+		Devices:   []collector.DeviceSnapshot{{ID: 3, PortListOK: true, PortCount: 1}},
+		Ports:     []collector.PortSnapshot{{Key: collector.PortKey{Device: 3}}},
+	}
+	got, err := lost.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Device, "3")
+	require.Contains(t, got.Detail, "expected 2")
+}
+
+func TestUBLostCheckerDetectsZeroPorts(t *testing.T) {
+	c := &ubLostChecker{spec: &config.UbnetSpec{HRN5Count: 8, PortsPerDevice: 17}}
+	s := &collector.Snapshot{HostPorts: make([]collector.HostPortSnapshot, 8)}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Detail, "no UB ports found")
+}
+
+func TestUBErrorsCheckerReadsAllErrorFields(t *testing.T) {
+	c := &ubErrorsChecker{spec: &config.UbnetSpec{}}
+	for _, field := range errorFields {
+		s := &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}, CounterDelta: map[string]uint64{field: 1}}}}
+		got, err := c.Check(context.Background(), s)
+		require.NoError(t, err, field)
+		require.Equal(t, consts.LevelWarning, got.Level, field)
+		require.Equal(t, consts.StatusAbnormal, got.Status, field)
+		require.Contains(t, got.Detail, field, field)
+	}
+	for _, field := range []string{"drop_ind_cnt_rx", "lpbk_ind_cnt_tx", "retry_req_sum", "retry_ack_sum", "err_ind_cnt_tx", "core_mib_rxpfcpkts"} {
+		s := &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}, CounterDelta: map[string]uint64{field: 1}}}}
+		got, err := c.Check(context.Background(), s)
+		require.NoError(t, err, field)
+		require.Equal(t, consts.StatusNormal, got.Status, field)
+	}
+}
+
+func TestUBErrorsCheckerCriticalDeltaAndHighestWins(t *testing.T) {
+	c := &ubErrorsChecker{spec: &config.UbnetSpec{UBErrorCriticalDelta: 100}}
+	s := &collector.Snapshot{Ports: []collector.PortSnapshot{
+		{Key: collector.PortKey{Device: 0, UDie: 0, Port: 1}, CounterDelta: map[string]uint64{"crc_error_sum": 5}},
+		{Key: collector.PortKey{Device: 1, UDie: 0, Port: 2}, CounterDelta: map[string]uint64{"route_err_cnt_rx": 1000}},
+	}}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Device, "0/0/1")
+	require.Contains(t, got.Device, "1/0/2")
+}
+
+func TestUBPFCCheckerReadsAllPFCFields(t *testing.T) {
+	c := &ubPFCChecker{spec: &config.UbnetSpec{CheckPFC: true}}
+	for _, field := range pfcFields {
+		s := &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}, CounterDelta: map[string]uint64{field: 1}}}}
+		got, err := c.Check(context.Background(), s)
+		require.NoError(t, err, field)
+		require.Equal(t, consts.LevelWarning, got.Level, field)
+		require.Contains(t, got.Detail, field, field)
+	}
+	disabled := &ubPFCChecker{spec: &config.UbnetSpec{CheckPFC: false}}
+	s := &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 0}, CounterDelta: map[string]uint64{"core_mib_rxpfcpkts": 1}}}}
+	got, err := disabled.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+}
+
+func TestUBNICCheckerReadsHostCounters(t *testing.T) {
+	c := &ubNICChecker{}
+	healthy := collector.HostPortSnapshot{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", OperState: "up"}
+	for _, field := range nicErrorFields {
+		p := healthy
+		p.CounterDelta = map[string]uint64{field: 1}
+		got, err := c.Check(context.Background(), &collector.Snapshot{HostPorts: []collector.HostPortSnapshot{p}})
+		require.NoError(t, err, field)
+		require.Equal(t, consts.LevelWarning, got.Level, field)
+	}
+	got, err := c.Check(context.Background(), &collector.Snapshot{HostPorts: []collector.HostPortSnapshot{healthy}})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+}
+
+func TestUBNICCheckerStateAndCounterPriority(t *testing.T) {
+	c := &ubNICChecker{}
+	s := &collector.Snapshot{HostPorts: []collector.HostPortSnapshot{
+		{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", OperState: "up", CounterDelta: map[string]uint64{"rx_crc_errors": 1}},
+		{Name: "hrn5_1", State: "1: DOWN", PhysState: "5: LinkUp", OperState: "up"},
+	}}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Device, "hrn5_0")
+	require.Contains(t, got.Device, "hrn5_1")
+}
+
+func TestUBCollectCheckerStaleRoundsAndEmptyHostPorts(t *testing.T) {
+	c := &ubCollectChecker{}
+	hosts := []collector.HostPortSnapshot{{Name: "hrn5_0"}}
+	for _, rounds := range []int{1, 2, 3} {
+		got, err := c.Check(context.Background(), &collector.Snapshot{Stale: true, StaleRounds: rounds, HostPorts: hosts})
+		require.NoError(t, err)
+		require.Equal(t, consts.StatusNormal, got.Status, rounds)
+		require.Contains(t, got.Detail, "stale for")
+	}
+	got, err := c.Check(context.Background(), &collector.Snapshot{Stale: true, StaleRounds: 4, HostPorts: hosts})
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+
+	got, err = c.Check(context.Background(), &collector.Snapshot{})
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Detail, "hrn5")
+
+	failed := &collector.Snapshot{HostPorts: hosts, Collection: map[string]collector.CollectionState{"ports": {Success: false, Error: "port enumeration failed on 8/8 devices"}}}
+	got, err = c.Check(context.Background(), failed)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Contains(t, got.Detail, "port enumeration failed")
 }

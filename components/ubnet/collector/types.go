@@ -22,6 +22,14 @@ type HostPortSnapshot struct {
 	Name, State, PhysState, Rate, LinkLayer, Netdev string            `json:",omitempty"`
 	OperState                                       string            `json:"oper_state,omitempty"`
 	Counters                                        map[string]uint64 `json:"counters,omitempty"`
+	CounterDelta                                    map[string]uint64 `json:"counter_delta,omitempty"`
+}
+type DeviceSnapshot struct {
+	ID         int      `json:"id"`
+	PortCount  int      `json:"port_count"`
+	PortListOK bool     `json:"port_list_ok"`
+	DevInfoOK  bool     `json:"dev_info_ok"`
+	Errors     []string `json:"errors,omitempty"`
 }
 type CollectionState struct {
 	Success     bool      `json:"success"`
@@ -29,11 +37,13 @@ type CollectionState struct {
 	LastSuccess time.Time `json:"last_success,omitempty"`
 }
 type Snapshot struct {
-	Time       time.Time                  `json:"time"`
-	Stale      bool                       `json:"stale"`
-	Ports      []PortSnapshot             `json:"ports"`
-	HostPorts  []HostPortSnapshot         `json:"host_ports"`
-	Collection map[string]CollectionState `json:"collection"`
+	Time        time.Time                  `json:"time"`
+	Stale       bool                       `json:"stale"`
+	StaleRounds int                        `json:"stale_rounds"`
+	Devices     []DeviceSnapshot           `json:"devices"`
+	Ports       []PortSnapshot             `json:"ports"`
+	HostPorts   []HostPortSnapshot         `json:"host_ports"`
+	Collection  map[string]CollectionState `json:"collection"`
 }
 
 func (s *Snapshot) JSON() (string, error) { data, err := json.Marshal(s); return string(data), err }

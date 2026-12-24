@@ -1,10 +1,15 @@
 package ubnet
 
 import (
+	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/components/ubnet/collector"
+	"github.com/scitix/sichek/components/ubnet/config"
+	"github.com/scitix/sichek/consts"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,4 +39,35 @@ func TestFormatSummaryShowsUBAbnormalPort(t *testing.T) {
 	require.Contains(t, text, "CRITICAL")
 	require.Contains(t, text, "device=2/1/4")
 	require.Contains(t, text, "2 UB ports are down")
+}
+
+func TestCollectionFailedResultIsCriticalCollectionChecker(t *testing.T) {
+	r := collectionFailedResult(errors.New("open dcmi: libdcmi.so not found"))
+	require.Equal(t, consts.StatusAbnormal, r.Status)
+	require.Equal(t, consts.LevelCritical, r.Level)
+	require.Len(t, r.Checkers, 1)
+	require.Equal(t, "collect", r.Checkers[0].Name)
+	require.Equal(t, "UBCollectionFailed", r.Checkers[0].ErrorName)
+	require.Contains(t, r.Checkers[0].Detail, "libdcmi.so not found")
+}
+
+func TestHealthCheckWithInitErrReportsCriticalWithoutGoError(t *testing.T) {
+	comp := &component{
+		ctx: context.Background(), cancel: func() {},
+		cfg:         &config.UbnetUserConfig{Ubnet: config.DefaultConfig()},
+		initErr:     errors.New("init dcmi: failed"),
+		cacheBuffer: make([]*common.Result, 2),
+		cacheInfo:   make([]common.Info, 2),
+	}
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, consts.StatusAbnormal, res.Status)
+	require.Equal(t, consts.LevelCritical, res.Level)
+	require.Len(t, res.Checkers, 1)
+	require.Equal(t, "UBCollectionFailed", res.Checkers[0].ErrorName)
+	cached, _ := comp.LastResult()
+	require.Equal(t, res, cached)
+	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameUbnet, time.Second, comp.HealthCheck)
+	require.NoError(t, comp.Stop())
 }
