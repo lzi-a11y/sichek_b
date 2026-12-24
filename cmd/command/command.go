@@ -40,6 +40,8 @@ func NewRootCmd() *cobra.Command {
 				"gpuevents":  true,
 				"h":          true,
 				"all":        true,
+				"ascend":     true,
+				"ubnet":      true,
 				"run":        true,
 				"ethernet":   true,
 				"e":          true,
@@ -58,6 +60,8 @@ func NewRootCmd() *cobra.Command {
 	}
 
 	rootCmd.AddCommand(component.NewCPUCmd())
+	rootCmd.AddCommand(component.NewAscendCmd())
+	rootCmd.AddCommand(component.NewUbnetCmd())
 	rootCmd.AddCommand(component.NewNvidiaCmd())
 	rootCmd.AddCommand(component.NewInfinibandCmd())
 	rootCmd.AddCommand(component.NewEthernetCmd())

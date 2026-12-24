@@ -42,6 +42,8 @@ type nodeAnnotation struct {
 	OVS         map[string][]*annotation `json:"ovs"`
 	GpuProbe    map[string][]*annotation `json:"gpuprobe"`
 	RdmaEnv     map[string][]*annotation `json:"rdmaenv"`
+	Ascend      map[string][]*annotation `json:"ascend"`
+	Ubnet       map[string][]*annotation `json:"ubnet"`
 }
 
 func GetAnnotationFromJson(jsonStr string) (*nodeAnnotation, error) {
@@ -124,6 +126,10 @@ func (a *nodeAnnotation) getAnnotationsByItem(item string) (map[string][]*annota
 		return a.GpuProbe, nil
 	case consts.ComponentNameRdmaEnv:
 		return a.RdmaEnv, nil
+	case consts.ComponentNameAscend:
+		return a.Ascend, nil
+	case consts.ComponentNameUbnet:
+		return a.Ubnet, nil
 	}
 	return nil, fmt.Errorf("input item %s is not supported", item)
 }
@@ -161,6 +167,10 @@ func (a *nodeAnnotation) setAnnotationsByItem(item string, annotations map[strin
 		a.GpuProbe = annotations
 	case consts.ComponentNameRdmaEnv:
 		a.RdmaEnv = annotations
+	case consts.ComponentNameAscend:
+		a.Ascend = annotations
+	case consts.ComponentNameUbnet:
+		a.Ubnet = annotations
 	}
 	return nil
 }

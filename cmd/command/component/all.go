@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"github.com/scitix/sichek/cmd/command/spec"
+	"github.com/scitix/sichek/components/ascend"
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/components/cpu"
 	"github.com/scitix/sichek/components/dmesg"
@@ -40,6 +41,7 @@ import (
 	"github.com/scitix/sichek/components/sysinfo"
 	"github.com/scitix/sichek/components/syslog"
 	"github.com/scitix/sichek/components/transceiver"
+	"github.com/scitix/sichek/components/ubnet"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/utils"
 	"github.com/sirupsen/logrus"
@@ -171,6 +173,16 @@ func NewAllCmd() *cobra.Command {
 
 func NewComponent(componentName string, cfgFile string, specFile string, ignoredCheckers []string) (common.Component, error) {
 	switch componentName {
+	case consts.ComponentNameAscend:
+		if !utils.IsAscendNPUExist() {
+			return nil, fmt.Errorf("ascend NPU is not present")
+		}
+		return ascend.NewComponent(cfgFile, specFile, ignoredCheckers)
+	case consts.ComponentNameUbnet:
+		if !utils.IsAscendNPUExist() {
+			return nil, fmt.Errorf("ascend NPU is not present")
+		}
+		return ubnet.NewComponent(cfgFile, specFile, ignoredCheckers)
 	case consts.ComponentNameGpfs:
 		return gpfs.NewGpfsComponent(cfgFile, specFile)
 	case consts.ComponentNameCPU:
