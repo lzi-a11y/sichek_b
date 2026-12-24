@@ -1,0 +1,152 @@
+/*
+Copyright 2024 The Scitix Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+*/
+package ubnet
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/scitix/sichek/components/common"
+	"github.com/scitix/sichek/components/ubnet/checker"
+	"github.com/scitix/sichek/components/ubnet/collector"
+	"github.com/scitix/sichek/components/ubnet/config"
+	ubmetrics "github.com/scitix/sichek/components/ubnet/metrics"
+	"github.com/scitix/sichek/consts"
+	"github.com/scitix/sichek/pkg/ascend/dcmi"
+	"github.com/scitix/sichek/pkg/ascend/hccn"
+	"github.com/scitix/sichek/pkg/ascend/sysfs"
+	"github.com/scitix/sichek/pkg/utils"
+)
+
+type component struct {
+	ctx         context.Context
+	cancel      context.CancelFunc
+	cfg         *config.UbnetUserConfig
+	collector   *collector.Collector
+	checkers    []common.Checker
+	metrics     *ubmetrics.Metrics
+	dcmi        dcmi.Interface
+	cacheMtx    sync.RWMutex
+	cacheBuffer []*common.Result
+	cacheInfo   []common.Info
+	currIndex   int
+	service     *common.CommonService
+}
+
+var (
+	componentInstance *component
+	componentOnce     sync.Once
+)
+
+func NewComponent(cfgFile, specFile string, ignored []string) (common.Component, error) {
+	var err error
+	componentOnce.Do(func() { componentInstance, err = newComponent(cfgFile, specFile, ignored) })
+	return componentInstance, err
+}
+func newComponent(cfgFile, specFile string, ignored []string) (*component, error) {
+	cfg := &config.UbnetUserConfig{}
+	_ = common.LoadUserConfig(cfgFile, cfg)
+	cfg.ApplyDefaults()
+	if len(ignored) > 0 {
+		cfg.Ubnet.IgnoredCheckers = ignored
+	}
+	spec, err := config.LookupSpec(specFile, "Ascend950DT")
+	if err != nil {
+		return nil, err
+	}
+	d, err := dcmi.Open("")
+	if err != nil {
+		return nil, err
+	}
+	if err = d.Init(); err != nil {
+		d.Close()
+		return nil, err
+	}
+	runner := hccn.NewRunner("", cfg.Ubnet.HCCNTimeout.Duration, cfg.Ubnet.HCCNMaxParallel)
+	checks := checker.NewCheckers(spec)
+	ctx, cancel := context.WithCancel(context.Background())
+	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, collector: collector.New(d, runner, sysfs.NewReader(""), nil, spec), checkers: checks, metrics: ubmetrics.New(), dcmi: d, cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize)}
+	comp.service = common.NewCommonService(ctx, cfg, consts.ComponentNameUbnet, comp.GetTimeout(), comp.HealthCheck)
+	return comp, nil
+}
+func (c *component) Name() string { return consts.ComponentNameUbnet }
+func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
+	info, err := c.collector.Collect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if c.cfg.Ubnet.EnableMetrics {
+		c.metrics.Export(info)
+	}
+	result := common.Check(ctx, c.Name(), info, c.checkers)
+	c.cacheMtx.Lock()
+	c.cacheBuffer[c.currIndex] = result
+	c.cacheInfo[c.currIndex] = info
+	c.currIndex = (c.currIndex + 1) % len(c.cacheBuffer)
+	c.cacheMtx.Unlock()
+	return result, nil
+}
+func (c *component) CacheResults() ([]*common.Result, error) {
+	c.cacheMtx.RLock()
+	defer c.cacheMtx.RUnlock()
+	return c.cacheBuffer, nil
+}
+func (c *component) LastResult() (*common.Result, error) {
+	c.cacheMtx.RLock()
+	defer c.cacheMtx.RUnlock()
+	i := c.currIndex - 1
+	if i < 0 {
+		i = len(c.cacheBuffer) - 1
+	}
+	return c.cacheBuffer[i], nil
+}
+func (c *component) CacheInfos() ([]common.Info, error) {
+	c.cacheMtx.RLock()
+	defer c.cacheMtx.RUnlock()
+	return c.cacheInfo, nil
+}
+func (c *component) LastInfo() (common.Info, error) {
+	c.cacheMtx.RLock()
+	defer c.cacheMtx.RUnlock()
+	i := c.currIndex - 1
+	if i < 0 {
+		i = len(c.cacheInfo) - 1
+	}
+	return c.cacheInfo[i], nil
+}
+func (c *component) Start() <-chan *common.Result { return c.service.Start() }
+func (c *component) Stop() error                  { c.cancel(); c.dcmi.Close(); return c.service.Stop() }
+func (c *component) Status() bool                 { return c.service.Status() }
+func (c *component) GetTimeout() time.Duration {
+	if c.cfg.Ubnet.QueryInterval.Duration > 0 {
+		return c.cfg.Ubnet.QueryInterval.Duration
+	}
+	return consts.UbnetCmdTimeout
+}
+func (c *component) Update(cfg common.ComponentUserConfig) error {
+	v, ok := cfg.(*config.UbnetUserConfig)
+	if !ok {
+		return fmt.Errorf("update wrong config type for ubnet")
+	}
+	c.cfg = v
+	return c.service.Update(cfg)
+}
+func (c *component) PrintInfo(info common.Info, result *common.Result, summary bool) bool {
+	if result == nil {
+		return true
+	}
+	pass := !(result.Status == consts.StatusAbnormal && result.Level != consts.LevelInfo)
+	if summary {
+		utils.PrintTitle("UBNet", "-")
+		if s, ok := info.(*collector.Snapshot); ok {
+			fmt.Printf("UB ports: %d, hrn5: %d\n", len(s.Ports), len(s.HostPorts))
+		}
+	}
+	return pass
+}

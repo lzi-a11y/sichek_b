@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"encoding/json"
 	"time"
 )
 
@@ -53,3 +54,5 @@ type Snapshot struct {
 	Devices            []DeviceSnapshot           `json:"devices"`
 	Collection         map[string]CollectionState `json:"collection"`
 }
+
+func (s *Snapshot) JSON() (string, error) { data, err := json.Marshal(s); return string(data), err }

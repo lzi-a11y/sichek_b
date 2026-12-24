@@ -1,6 +1,9 @@
 package collector
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 type PortKey struct{ Device, UDie, Port int }
 type PortSnapshot struct {
@@ -32,3 +35,5 @@ type Snapshot struct {
 	HostPorts  []HostPortSnapshot         `json:"host_ports"`
 	Collection map[string]CollectionState `json:"collection"`
 }
+
+func (s *Snapshot) JSON() (string, error) { data, err := json.Marshal(s); return string(data), err }
