@@ -18,6 +18,7 @@ package collector
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -870,4 +871,88 @@ func TestResampleAdvancesTimeOnlyWhenAReadSucceeds(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, got.Time.After(first.Time))
 	})
+}
+
+func TestCollectionStateRecordsPartialFailures(t *testing.T) {
+	sys := fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}, {Name: "hrn5_1", Netdev: "ens0f1"}}}
+	stats := &perNetdevStats{values: map[string]map[string]uint64{"ens0f0": {"rx_crc_errors": 1}}, errs: map[string]error{"ens0f1": errors.New("ethtool failed")}}
+	m := &dcmi.Mock{IDs: []int{0, 1}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}},
+		Errors: map[string]error{"port_pkt_stats:1/1/0": errors.New("stats failed")}}
+	runner := &speedHCCN{portErr: map[[3]int]error{{1, 1, 0}: errors.New("speed failed")}}
+	got, err := New(m, runner, sys, stats, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+	require.NoError(t, err)
+	for source, want := range map[string]int{"nic": 1, "counters": 1, "speed": 1} {
+		state := got.Collection[source]
+		require.True(t, state.Success, source)
+		require.True(t, state.Partial, source)
+		require.Equal(t, want, state.PartialErrors, source)
+		require.Empty(t, state.Error, source)
+	}
+	// Device-group source: one of two devices' dev_info fails.
+	runner2 := errorHCCN{devErr: map[int]error{1: errors.New("dev info failed")}}
+	got, err = New(m, runner2, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+	require.NoError(t, err)
+	// counters fails on 1/2 ports stays success+partial; link is partial on 1/2 devices.
+	require.True(t, got.Collection["link"].Success)
+	require.True(t, got.Collection["link"].Partial)
+	require.Equal(t, 1, got.Collection["link"].PartialErrors)
+	require.True(t, got.Collection["counters"].Success)
+	require.True(t, got.Collection["counters"].Partial)
+	require.Equal(t, 1, got.Collection["counters"].PartialErrors)
+}
+
+// versionHCCN is a fake whose hccn.Version can be configured and counted.
+type versionHCCN struct {
+	speedHCCN
+	info  hccn.VersionInfo
+	err   error
+	mu    sync.Mutex
+	calls int
+}
+
+func (v *versionHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
+	v.mu.Lock()
+	v.calls++
+	v.mu.Unlock()
+	if v.err != nil {
+		return hccn.VersionInfo{}, v.err
+	}
+	return v.info, nil
+}
+func (v *versionHCCN) versionCalls() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.calls
+}
+
+func TestCollectorReadsNetworkVersionOncePerRound(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0, 1}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}}}
+	runner := &versionHCCN{info: hccn.VersionInfo{Driver: "1.2.3", Firmware: "4.5.6"}}
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
+
+	got, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, runner.versionCalls(), "once per round, not per device or per port")
+	require.Equal(t, "1.2.3", got.NetworkDriver)
+	require.Equal(t, "4.5.6", got.NetworkFirmware)
+	for source, state := range got.Collection {
+		require.True(t, state.Success, source)
+	}
+
+	// A failed version read leaves both fields empty and does not fail any
+	// collection source, and still runs once per round.
+	runner.err = errors.New("hccn_tool -version failed")
+	got, err = c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 2, runner.versionCalls())
+	require.Empty(t, got.NetworkDriver)
+	require.Empty(t, got.NetworkFirmware)
+	for source, state := range got.Collection {
+		require.True(t, state.Success, source)
+	}
+
+	// Non-slow rounds run it too.
+	got, err = c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 3, runner.versionCalls())
 }

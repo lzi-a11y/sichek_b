@@ -255,6 +255,30 @@ func TestExportUtilization(t *testing.T) {
 	}
 }
 
+func TestExportOmitsSeriesWhoseReadFailed(t *testing.T) {
+	m := testMetrics(t)
+	mock := fullMock(0, 1)
+	mock.Errors["health:0"] = errRead
+	mock.Errors["error_codes:1"] = errRead
+	m.Export(collect(t, mock))
+
+	// Device 0's health read failed: no health_code series for it, device 1 keeps its.
+	got := metricSeries(t, m, "health", "health_code")
+	require.Equal(t, map[string]float64{canon(map[string]string{"device": "1"}): 2}, got)
+	// Device 1's fault-code read failed: no fault_code_count series for it; device 0's
+	// fault_code_count is emitted as 0 when the read succeeded with an empty list.
+	require.Equal(t, map[string]float64{canon(map[string]string{"device": "0"}): 1}, metricSeries(t, m, "fault", "fault_code_count"))
+
+	// A device whose health read succeeded with value 0 still emits 0; an
+	// empty fault list from a successful read still emits 0.
+	mock = fullMock(0)
+	mock.HealthByID[0] = 0
+	mock.ErrorsByID[0] = nil
+	m.Export(collect(t, mock))
+	require.Equal(t, map[string]float64{canon(map[string]string{"device": "0"}): 0}, metricSeries(t, m, "health", "health_code"))
+	require.Equal(t, map[string]float64{canon(map[string]string{"device": "0"}): 0}, metricSeries(t, m, "fault", "fault_code_count"))
+}
+
 func TestExportLastSuccessTimestamp(t *testing.T) {
 	m := testMetrics(t)
 	mock := fullMock(0)

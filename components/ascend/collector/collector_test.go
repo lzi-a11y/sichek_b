@@ -565,3 +565,88 @@ func TestResampleDoesNotReReadUtilization(t *testing.T) {
 	require.Equal(t, 1, d.utilCalls(), "Resample must not re-read utilization")
 	require.Equal(t, first.Devices[0].Utilization, second.Devices[0].Utilization)
 }
+
+func TestCollectionStateRecordsPartialFailures(t *testing.T) {
+	// One of two devices fails its health and ECC read: the source stays
+	// successful (all-fail rule) but marks the partial failure and count.
+	m := &dcmi.Mock{
+		IDs:        []int{0, 1},
+		HealthByID: map[int]uint32{0: 0, 1: 0},
+		ECCByID:    map[int]dcmi.ECCInfo{0: {Enabled: true}},
+		Errors:     map[string]error{"health:1": errors.New("health boom"), "ecc:1": errors.New("ecc boom")},
+	}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+	require.NoError(t, err)
+	health := got.Collection["health"]
+	require.True(t, health.Success)
+	require.True(t, health.Partial)
+	require.Equal(t, 1, health.PartialErrors)
+	require.Empty(t, health.Error)
+	require.False(t, health.LastSuccess.IsZero())
+	ecc := got.Collection["ecc"]
+	require.True(t, ecc.Success)
+	require.True(t, ecc.Partial)
+	require.Equal(t, 1, ecc.PartialErrors)
+	// A group without failures is not partial.
+	require.False(t, got.Collection["fault"].Partial)
+	require.Equal(t, 0, got.Collection["fault"].PartialErrors)
+
+	// All devices failing leaves the failed state and no partial flag.
+	all := &dcmi.Mock{IDs: []int{0, 1}, HealthByID: map[int]uint32{}, Errors: map[string]error{"health:0": errors.New("boom"), "health:1": errors.New("boom")}}
+	got, err = New(all, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.Collection["health"].Success)
+	require.False(t, got.Collection["health"].Partial)
+	require.Equal(t, 0, got.Collection["health"].PartialErrors)
+	require.Contains(t, got.Collection["health"].Error, "2/2")
+}
+
+func TestTelemetryPartialFailure(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0, 1}, HealthByID: map[int]uint32{0: 0, 1: 0}, Errors: map[string]error{"hbm:1": errors.New("hbm boom")}}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.Collection["telemetry"].Success)
+	require.True(t, got.Collection["telemetry"].Partial)
+	require.Equal(t, 1, got.Collection["telemetry"].PartialErrors)
+}
+
+type driverHealthCountingDCMI struct {
+	*dcmi.Mock
+	mu    sync.Mutex
+	calls int
+}
+
+func (d *driverHealthCountingDCMI) DriverHealth() (uint32, error) {
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	return d.Mock.DriverHealth()
+}
+func (d *driverHealthCountingDCMI) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+func TestCollectorReadsDriverHealthOncePerRound(t *testing.T) {
+	m := &driverHealthCountingDCMI{Mock: &dcmi.Mock{IDs: []int{0, 1}, DriverHealthValue: 3}}
+	c := New(m, nil, &config.AscendSpec{DeviceCount: 2})
+	got, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, m.count())
+	require.NotNil(t, got.DriverHealth)
+	require.Equal(t, uint32(3), *got.DriverHealth)
+	for source, state := range got.Collection {
+		require.True(t, state.Success, source)
+	}
+
+	// A failed DriverHealth read leaves the field nil and does not fail any
+	// collection source (report-only).
+	m.Mock.Errors = map[string]error{"driver_health": errors.New("driver health unavailable")}
+	got, err = c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, got.DriverHealth)
+	for source, state := range got.Collection {
+		require.True(t, state.Success, source)
+	}
+}

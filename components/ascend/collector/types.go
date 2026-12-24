@@ -20,10 +20,17 @@ import (
 	"time"
 )
 
+// CollectionState is the aggregate state of one collection source. Success
+// is false only when every enumerated entity failed (all-fail rule); when
+// some but not all failed, Success stays true and Partial is set with
+// PartialErrors counting the failed entities, so a single-card read failure
+// is visible without flipping the source to failed (design §10 "部分失败记 0").
 type CollectionState struct {
-	Success     bool      `json:"success"`
-	Error       string    `json:"error,omitempty"`
-	LastSuccess time.Time `json:"last_success,omitempty"`
+	Success       bool      `json:"success"`
+	Error         string    `json:"error,omitempty"`
+	LastSuccess   time.Time `json:"last_success,omitempty"`
+	Partial       bool      `json:"partial,omitempty"`
+	PartialErrors int       `json:"partial_errors,omitempty"`
 }
 type FieldError struct {
 	Field string `json:"field"`
@@ -81,19 +88,22 @@ type ECCDelta struct {
 	Baseline                    bool  `json:"baseline"`
 }
 type Snapshot struct {
-	Time               time.Time                  `json:"time"`
-	Stale              bool                       `json:"stale"`
-	StaleRounds        int                        `json:"stale_rounds"`
-	DeviceCount        int                        `json:"device_count"`
-	ExpectedCount      int                        `json:"device_count_expected"`
-	DeviceLostEvidence bool                       `json:"device_lost_evidence"`
-	Firmware           *string                    `json:"firmware_version,omitempty"`
-	DriverVersion      string                     `json:"driver_version,omitempty"`
-	DCMIVersion        string                     `json:"dcmi_version,omitempty"`
-	Devices            []DeviceSnapshot           `json:"devices"`
-	ECCDelta           []ECCDelta                 `json:"ecc_delta,omitempty"`
-	VersionErrors      []FieldError               `json:"version_errors,omitempty"`
-	Collection         map[string]CollectionState `json:"collection"`
+	Time               time.Time `json:"time"`
+	Stale              bool      `json:"stale"`
+	StaleRounds        int       `json:"stale_rounds"`
+	DeviceCount        int       `json:"device_count"`
+	ExpectedCount      int       `json:"device_count_expected"`
+	DeviceLostEvidence bool      `json:"device_lost_evidence"`
+	Firmware           *string   `json:"firmware_version,omitempty"`
+	DriverVersion      string    `json:"driver_version,omitempty"`
+	DCMIVersion        string    `json:"dcmi_version,omitempty"`
+	// DriverHealth is the get_driver_health value, report-only (design §5.1):
+	// a failed read leaves it nil and never fails a collection source.
+	DriverHealth  *uint32                    `json:"driver_health,omitempty"`
+	Devices       []DeviceSnapshot           `json:"devices"`
+	ECCDelta      []ECCDelta                 `json:"ecc_delta,omitempty"`
+	VersionErrors []FieldError               `json:"version_errors,omitempty"`
+	Collection    map[string]CollectionState `json:"collection"`
 }
 
 func (s *Snapshot) JSON() (string, error) { data, err := json.Marshal(s); return string(data), err }

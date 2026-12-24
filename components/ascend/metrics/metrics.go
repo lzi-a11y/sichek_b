@@ -97,8 +97,16 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 	m.device.SetMetric("device_count_expected", nil, finite(float64(s.ExpectedCount)))
 	for _, d := range s.Devices {
 		label := []string{itoa(d.ID)}
-		m.health.SetMetric("health_code", label, finite(float64(d.Health)))
-		m.fault.SetMetric("fault_code_count", label, finite(float64(len(d.FaultCodes))))
+		// Design §10: 字段读取失败时该序列不发布. health_code is emitted only
+		// when the health read succeeded (a genuine health 0 still emits 0);
+		// fault_code_count only when the device's fault-code read did not fail
+		// (a successful read with an empty list still emits 0).
+		if d.HealthOK {
+			m.health.SetMetric("health_code", label, finite(float64(d.Health)))
+		}
+		if !hasFieldError(d, "fault_codes") {
+			m.fault.SetMetric("fault_code_count", label, finite(float64(len(d.FaultCodes))))
+		}
 		if d.Temperature != nil {
 			m.temperature.SetMetric("temperature_celsius", label, finite(float64(*d.Temperature)))
 		}
@@ -143,3 +151,12 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 	}
 }
 func itoa(v int) string { return fmt.Sprintf("%d", v) }
+
+func hasFieldError(d collector.DeviceSnapshot, field string) bool {
+	for _, fe := range d.Errors {
+		if fe.Field == field {
+			return true
+		}
+	}
+	return false
+}

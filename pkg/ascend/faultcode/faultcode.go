@@ -13,6 +13,11 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
+// Package faultcode maps Ascend device fault codes to severity levels.
+//
+// The embedded faultCode.json is copied verbatim from mind-cluster
+// (Ascend/mind-cluster@ce7dc9f, Apache-2.0): 821 codes in 8 groups,
+// sha256 80c5f2e964be372009f397420017d2cc9ed5b03a910ae61e795b53f5ad8993e5.
 package faultcode
 
 import (

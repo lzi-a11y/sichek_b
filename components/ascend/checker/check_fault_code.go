@@ -59,6 +59,11 @@ func (c *faultCodeChecker) Check(_ context.Context, data any) (*common.CheckerRe
 			}
 			details = append(details, fmt.Sprintf("device %d code 0x%X %s", d.ID, fc.Code, fc.Description))
 		}
+		// Design §6.1: a non-zero health value with an empty fault-code list is
+		// still reported, with a Detail saying the list was empty.
+		if level != consts.LevelInfo && len(d.FaultCodes) == 0 {
+			details = append(details, fmt.Sprintf("device %d health=%d, fault code list is empty", d.ID, d.Health))
+		}
 		if level != consts.LevelInfo {
 			devices = append(devices, strconv.Itoa(d.ID))
 		}

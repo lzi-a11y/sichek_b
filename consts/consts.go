@@ -228,6 +228,12 @@ const NvidiaSWInfoProbeTimeout = 9 * time.Second
 const NvidiaSMITimeoutErrName = "NvidiaSMITimeout"
 
 const IbPerfTestTimeout = 600 * time.Second
+
+// UbnetCmdTimeout bounds a one-shot `sichek ubnet` run. One round costs about
+// 2.6s on the fast path plus ~7s when the slow speed sweep runs (~3.9s of
+// hccn_tool -g -speed), and one-shot mode samples twice across the default 10s
+// delta window (~17s total), which does not fit in the 30s CmdTimeout; it is a
+// separate constant for the same reason as TransceiverCmdTimeout.
 const UbnetCmdTimeout = 60 * time.Second
 const AllCmdTimeout = 60 * time.Second
 const DefaultCacheLine int64 = 10000              // Default cache line number for event filter

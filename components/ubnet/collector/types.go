@@ -51,19 +51,32 @@ type DeviceSnapshot struct {
 	DevInfoOK  bool     `json:"dev_info_ok"`
 	Errors     []string `json:"errors,omitempty"`
 }
+
+// CollectionState is the aggregate state of one collection source. Success
+// is false only when every enumerated entity failed (all-fail rule); when
+// some but not all failed, Success stays true and Partial is set with
+// PartialErrors counting the failed entities, so a single-card read failure
+// is visible without flipping the source to failed (design §10 "部分失败记 0").
 type CollectionState struct {
-	Success     bool      `json:"success"`
-	Error       string    `json:"error,omitempty"`
-	LastSuccess time.Time `json:"last_success,omitempty"`
+	Success       bool      `json:"success"`
+	Error         string    `json:"error,omitempty"`
+	LastSuccess   time.Time `json:"last_success,omitempty"`
+	Partial       bool      `json:"partial,omitempty"`
+	PartialErrors int       `json:"partial_errors,omitempty"`
 }
 type Snapshot struct {
-	Time        time.Time                  `json:"time"`
-	Stale       bool                       `json:"stale"`
-	StaleRounds int                        `json:"stale_rounds"`
-	Devices     []DeviceSnapshot           `json:"devices"`
-	Ports       []PortSnapshot             `json:"ports"`
-	HostPorts   []HostPortSnapshot         `json:"host_ports"`
-	Collection  map[string]CollectionState `json:"collection"`
+	Time        time.Time          `json:"time"`
+	Stale       bool               `json:"stale"`
+	StaleRounds int                `json:"stale_rounds"`
+	Devices     []DeviceSnapshot   `json:"devices"`
+	Ports       []PortSnapshot     `json:"ports"`
+	HostPorts   []HostPortSnapshot `json:"host_ports"`
+	// NetworkDriver / NetworkFirmware come from hccn_tool -g -version, read
+	// once per round and report-only (design §5.3): a failed read leaves both
+	// empty and never fails a collection source. Not exported as a metric.
+	NetworkDriver   string                     `json:"network_driver_version,omitempty"`
+	NetworkFirmware string                     `json:"network_firmware_version,omitempty"`
+	Collection      map[string]CollectionState `json:"collection"`
 }
 
 func (s *Snapshot) JSON() (string, error) { data, err := json.Marshal(s); return string(data), err }

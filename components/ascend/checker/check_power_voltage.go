@@ -37,6 +37,7 @@ func (c *powerVoltageChecker) Check(_ context.Context, data any) (*common.Checke
 	}
 	r := normal(c.Name(), "NPUPowerVoltageAbnormal")
 	if c.spec == nil {
+		r.Curr = telemetryRange(s)
 		return r, nil
 	}
 	level := consts.LevelInfo
@@ -69,5 +70,41 @@ func (c *powerVoltageChecker) Check(_ context.Context, data any) (*common.Checke
 		r.Device = strings.Join(devices, ",")
 		r.Detail = strings.Join(details, "; ")
 	}
+	// Observe-only (and alongside a violation): Curr carries the observed
+	// max power and voltage range (design §6.1).
+	r.Curr = telemetryRange(s)
 	return r, nil
+}
+
+func telemetryRange(s *collector.Snapshot) string {
+	var parts []string
+	var maxPower float64
+	havePower := false
+	var minV, maxV float64
+	haveV := false
+	for _, d := range s.Devices {
+		if d.Power != nil && (!havePower || float64(*d.Power) > maxPower) {
+			maxPower, havePower = float64(*d.Power), true
+		}
+		if d.Voltage != nil {
+			v := float64(*d.Voltage)
+			if !haveV {
+				minV, maxV, haveV = v, v, true
+			} else {
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+			}
+		}
+	}
+	if havePower {
+		parts = append(parts, fmt.Sprintf("max power %.1fW", maxPower))
+	}
+	if haveV {
+		parts = append(parts, fmt.Sprintf("voltage %.2f-%.2fV", minV, maxV))
+	}
+	return strings.Join(parts, ", ")
 }

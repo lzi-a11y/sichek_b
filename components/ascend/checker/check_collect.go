@@ -52,6 +52,14 @@ func (*collectChecker) Check(_ context.Context, data any) (*common.CheckerResult
 			return r, nil
 		}
 	}
+	for _, source := range []string{"inventory", "health", "fault", "ecc", "telemetry"} {
+		if state, ok := s.Collection[source]; ok && !state.Success {
+			r.Status = consts.StatusAbnormal
+			r.Level = consts.LevelCritical
+			r.Detail = source + ": " + state.Error
+			return r, nil
+		}
+	}
 	for source, state := range s.Collection {
 		if !state.Success {
 			r.Status = consts.StatusAbnormal
@@ -60,5 +68,28 @@ func (*collectChecker) Check(_ context.Context, data any) (*common.CheckerResult
 			return r, nil
 		}
 	}
+	// Partial failures (some devices, not all) stay Info: they are recorded in
+	// Detail for the annotation, without turning the group into a failure.
+	if detail := partialDetail(s.Collection); detail != "" {
+		r.Detail = detail
+	}
 	return r, nil
+}
+
+// partialDetail lists the sources that had some but not all entities fail.
+func partialDetail(collection map[string]collector.CollectionState) string {
+	parts := ""
+	for _, source := range []string{"inventory", "health", "fault", "ecc", "telemetry"} {
+		state, ok := collection[source]
+		if ok && state.Partial {
+			if parts != "" {
+				parts += ", "
+			}
+			parts += fmt.Sprintf("%s %d", source, state.PartialErrors)
+		}
+	}
+	if parts == "" {
+		return ""
+	}
+	return "partial read failures: " + parts
 }

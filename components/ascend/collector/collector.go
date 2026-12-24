@@ -148,6 +148,11 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		out.DCMIVersion = trimVersion(v.DCMI)
 		out.DriverVersion = trimVersion(v.Driver)
 	}
+	// get_driver_health is one cheap process-wide call per round, report-only
+	// (design §5.1); a failure is not a collection failure.
+	if v, err := c.dcmi.DriverHealth(); err == nil {
+		out.DriverHealth = &v
+	}
 	ids, err := c.dcmi.DeviceList()
 	if err != nil {
 		out.Collection["inventory"] = CollectionState{Error: err.Error()}
@@ -222,7 +227,12 @@ func markCollection(m map[string]CollectionState, source string, total, failed i
 		m[source] = CollectionState{Error: fmt.Sprintf("%s read failed on %d/%d devices", source, failed, total)}
 		return
 	}
-	m[source] = CollectionState{Success: true, LastSuccess: now}
+	state := CollectionState{Success: true, LastSuccess: now}
+	if total > 0 && failed > 0 {
+		state.Partial = true
+		state.PartialErrors = failed
+	}
+	m[source] = state
 }
 func countFieldErrors(devices []DeviceSnapshot, field string) int {
 	n := 0

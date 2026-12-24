@@ -341,10 +341,14 @@ func TestUBLostReportsSingleCardPortListFailureEndToEnd(t *testing.T) {
 	require.False(t, snap.Devices[1].PortListOK)
 	require.Contains(t, snap.Devices[1].Errors, "port_list: port_list failed with DCMI code -1")
 
+	// One card's PortList failed: ub_lost reports a collection failure (not a
+	// lost device), while collect stays normal because the all-fail rule did
+	// not trip (design §6.2).
 	lost := ubnetFindChecker(res, "ub_lost")
 	require.NotNil(t, lost)
 	require.Equal(t, consts.StatusAbnormal, lost.Status)
 	require.Equal(t, consts.LevelCritical, lost.Level)
+	require.Equal(t, "UBCollectionFailed", lost.ErrorName)
 	require.Equal(t, "1", lost.Device)
 	require.Contains(t, lost.Detail, "port enumeration failed")
 	collect := ubnetFindChecker(res, "collect")

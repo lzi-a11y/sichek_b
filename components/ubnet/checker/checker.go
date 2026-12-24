@@ -105,31 +105,42 @@ func (c *ubLinkChecker) Check(_ context.Context, data any) (*common.CheckerResul
 	for _, d := range s.Devices {
 		devInfoOK[d.ID] = d.DevInfoOK
 	}
-	var down []string
+	var down, unknown []string
 	total := 0
 	for _, p := range s.Ports {
+		// Only a device whose dev_info read failed is skipped: its status is
+		// untrustworthy (no dev_info -> no link judgement).
 		if ok, known := devInfoOK[p.Key.Device]; known && !ok {
 			continue
 		}
 		total++
-		if p.LinkStatus == "" || strings.EqualFold(p.LinkStatus, "UP") {
+		if p.LinkStatus == "" {
+			// dev_info succeeded (or the device is not listed as failed) yet
+			// this port has no link status: unknown, not UP. Report it at
+			// Warning so it is never silently treated as healthy.
+			unknown = append(unknown, portName(p.Key))
+			continue
+		}
+		if strings.EqualFold(p.LinkStatus, "UP") {
 			continue
 		}
 		down = append(down, portName(p.Key))
 	}
-	if len(down) == 0 {
-		return r, nil
+	if len(down) > 0 {
+		level := consts.LevelWarning
+		detail := fmt.Sprintf("%d UB ports are down", len(down))
+		if len(down) >= 2 {
+			level = consts.LevelCritical
+		}
+		if total > 0 && len(down) >= total {
+			level = consts.LevelCritical
+			detail = fmt.Sprintf("%d UB ports are down: all ports down (switch side?)", len(down))
+		}
+		raise(r, level, strings.Join(down, ","), detail)
 	}
-	level := consts.LevelWarning
-	detail := fmt.Sprintf("%d UB ports are down", len(down))
-	if len(down) >= 2 {
-		level = consts.LevelCritical
+	if len(unknown) > 0 {
+		raise(r, consts.LevelWarning, strings.Join(unknown, ","), fmt.Sprintf("%d UB ports have link status unknown (missing from dev_info)", len(unknown)))
 	}
-	if total > 0 && len(down) >= total {
-		level = consts.LevelCritical
-		detail = fmt.Sprintf("%d UB ports are down: all ports down (switch side?)", len(down))
-	}
-	raise(r, level, strings.Join(down, ","), detail)
 	return r, nil
 }
 
@@ -182,6 +193,18 @@ func (c *ubLostChecker) Check(_ context.Context, data any) (*common.CheckerResul
 		return nil, fmt.Errorf("expected ubnet snapshot")
 	}
 	r := normal(c.Name(), "UBDeviceLost")
+	// Design §6.2: ub_lost reports positive evidence of a lost device only.
+	// A failed sysfs or DCMI port enumeration means the count cannot be
+	// verified: it is a collection failure (UBCollectionFailed), never
+	// UBDeviceLost, so an empty inventory from a failed source cannot look
+	// like a node that lost its ports.
+	collectRes := normal(c.Name(), "UBCollectionFailed")
+	if state, ok := s.Collection["sysfs"]; ok && !state.Success {
+		raise(collectRes, consts.LevelCritical, "node", "cannot verify device count: sysfs: "+state.Error)
+	}
+	if state, ok := s.Collection["ports"]; ok && !state.Success {
+		raise(collectRes, consts.LevelCritical, "node", "cannot verify device count: ports: "+state.Error)
+	}
 	if c.spec.HRN5Count > 0 && len(s.HostPorts) < c.spec.HRN5Count {
 		raise(r, consts.LevelCritical, "node", fmt.Sprintf("expected %d hrn5 ports, found %d", c.spec.HRN5Count, len(s.HostPorts)))
 	}
@@ -194,15 +217,31 @@ func (c *ubLostChecker) Check(_ context.Context, data any) (*common.CheckerResul
 					break
 				}
 			}
-			raise(r, consts.LevelCritical, strconv.Itoa(d.ID), detail)
+			raise(collectRes, consts.LevelCritical, strconv.Itoa(d.ID), detail)
 			continue
 		}
 		if c.spec.PortsPerDevice > 0 && d.PortCount != c.spec.PortsPerDevice {
 			raise(r, consts.LevelCritical, strconv.Itoa(d.ID), fmt.Sprintf("device %d has %d ports, expected %d", d.ID, d.PortCount, c.spec.PortsPerDevice))
 		}
 	}
-	if c.spec.HRN5Count > 0 && len(s.Ports) == 0 {
+	if c.spec.HRN5Count > 0 && len(s.Ports) == 0 && collectRes.Status == consts.StatusNormal {
 		raise(r, consts.LevelCritical, "node", "no UB ports found")
+	}
+	if collectRes.Status != consts.StatusNormal {
+		// A collection failure is reported under its own error name; any
+		// positive evidence found alongside it is still spelled out.
+		if r.Detail != "" {
+			collectRes.Detail += "; " + r.Detail
+		}
+		if r.Device != "" {
+			if collectRes.Device == "" {
+				collectRes.Device = r.Device
+			} else {
+				collectRes.Device += "," + r.Device
+			}
+		}
+		collectRes.Status = consts.StatusAbnormal
+		return collectRes, nil
 	}
 	return r, nil
 }
@@ -285,10 +324,30 @@ func (*ubCollectChecker) Check(_ context.Context, data any) (*common.CheckerResu
 		return nil, fmt.Errorf("expected ubnet snapshot")
 	}
 	r := normal("collect", "UBCollectionFailed")
+	for _, source := range []string{"sysfs", "ports", "counters", "link", "speed", "nic"} {
+		if state, ok := s.Collection[source]; ok && !state.Success {
+			raise(r, consts.LevelCritical, "", source+": "+state.Error)
+		}
+	}
 	for source, state := range s.Collection {
 		if !state.Success {
 			raise(r, consts.LevelCritical, "", source+": "+state.Error)
 		}
+	}
+	// Partial failures (some ports or devices, not all) stay Info: they are
+	// recorded in Detail for the annotation, without failing the source.
+	parts := ""
+	for _, source := range []string{"sysfs", "ports", "counters", "link", "speed", "nic"} {
+		state, ok := s.Collection[source]
+		if ok && state.Partial {
+			if parts != "" {
+				parts += ", "
+			}
+			parts += fmt.Sprintf("%s %d", source, state.PartialErrors)
+		}
+	}
+	if parts != "" {
+		raise(r, consts.LevelInfo, "", "partial read failures: "+parts)
 	}
 	if s.Stale {
 		if s.StaleRounds > 3 {

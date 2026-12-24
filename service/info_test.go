@@ -31,3 +31,14 @@ func TestNodeAnnotation_OVSRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, got, 1)
 }
+
+func TestNodeAnnotation_AscendUbnetRoundTrip(t *testing.T) {
+	a := &nodeAnnotation{}
+	anns := map[string][]*annotation{"node": {{}}}
+	for _, item := range []string{consts.ComponentNameAscend, consts.ComponentNameUbnet} {
+		require.NoError(t, a.setAnnotationsByItem(item, anns))
+		got, err := a.getAnnotationsByItem(item)
+		require.NoError(t, err)
+		require.Len(t, got, 1, item)
+	}
+}

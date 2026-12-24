@@ -34,6 +34,12 @@ type Mock struct {
 	StatsByKey            map[string]PortPktStats
 	StatsCountersByKey    map[string]map[string]uint64
 	MultiUtilByID         map[int]UtilizationInfo
+	// BootByID overrides the boot status per device; when the map has no entry
+	// (or is nil) BootStatus returns 16, the value the other tests rely on.
+	BootByID map[int]uint32
+	// DriverHealthValue is returned by DriverHealth; Errors["driver_health"]
+	// makes it fail.
+	DriverHealthValue uint32
 }
 
 func (m *Mock) Init() error                { return nil }
@@ -62,7 +68,15 @@ func (m *Mock) ECC(id int) (ECCInfo, error) {
 func (m *Mock) MultiUtil(id int) (UtilizationInfo, error) {
 	return m.MultiUtilByID[id], m.Errors[fmt.Sprintf("multi_util:%d", id)]
 }
-func (m *Mock) BootStatus(int) (uint32, error) { return 16, nil }
+func (m *Mock) BootStatus(id int) (uint32, error) {
+	if err := m.Errors[fmt.Sprintf("boot_status:%d", id)]; err != nil {
+		return 0, err
+	}
+	if v, ok := m.BootByID[id]; ok {
+		return v, nil
+	}
+	return 16, nil
+}
 func (m *Mock) PortList(id int) ([]PortInfo, error) {
 	if err := m.Errors[fmt.Sprintf("port_list:%d", id)]; err != nil {
 		return nil, err
@@ -80,8 +94,13 @@ func (m *Mock) PortPktStats(id, udie, port int) (PortPktStats, error) {
 	}
 	return stats, nil
 }
-func (m *Mock) DriverHealth() (uint32, error) { return 0, nil }
-func (m *Mock) Versions() (Versions, error)   { return Versions{}, nil }
+func (m *Mock) DriverHealth() (uint32, error) {
+	if err := m.Errors["driver_health"]; err != nil {
+		return 0, err
+	}
+	return m.DriverHealthValue, nil
+}
+func (m *Mock) Versions() (Versions, error) { return Versions{}, nil }
 func (m *Mock) ComponentVersion(id, typ int) (string, error) {
 	v := strings.TrimSpace(strings.TrimRight(m.ComponentVersionsByID[id], "\x00"))
 	return v, m.Errors[fmt.Sprintf("component_version:%d", id)]

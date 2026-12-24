@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 
+	"fmt"
+
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
 	"github.com/scitix/sichek/components/common"
@@ -475,4 +477,125 @@ func TestNewCheckersHonoursIgnoredList(t *testing.T) {
 		require.NotContains(t, got, "collect")
 		require.Equal(t, []string{"device_lost", "fault_code", "temperature", "power_voltage", "hbm_ecc", "software", "boot"}, got)
 	})
+}
+
+func TestCollectCheckerSurfacesPartialFailuresAsInfo(t *testing.T) {
+	got, err := (&collectChecker{}).Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, HealthOK: true}, {ID: 1}},
+		Collection: map[string]collector.CollectionState{
+			"inventory": {Success: true}, "fault": {Success: true}, "ecc": {Success: true}, "telemetry": {Success: true},
+			"health": {Success: true, Partial: true, PartialErrors: 1},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status, "a partial failure is not Critical")
+	require.Equal(t, consts.LevelInfo, got.Level)
+	require.Contains(t, got.Detail, "partial read failures: health 1")
+	require.NotEmpty(t, got.ErrorName)
+}
+
+func TestBootChecker(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		boot       uint32
+		wantStatus string
+		wantLevel  string
+	}{
+		{"boot 3 DCMI_BOOT_STATUS_FINISH is normal", 3, consts.StatusNormal, consts.LevelInfo},
+		{"boot 16 DCMI_SYSTEM_START_FINISH is normal", 16, consts.StatusNormal, consts.LevelInfo},
+		{"boot 0 UNINIT is Critical", 0, consts.StatusAbnormal, consts.LevelCritical},
+		{"boot 1 BIOS is Critical", 1, consts.StatusAbnormal, consts.LevelCritical},
+		{"boot 2 OS is Critical", 2, consts.StatusAbnormal, consts.LevelCritical},
+		{"boot 17 unknown is Critical", 17, consts.StatusAbnormal, consts.LevelCritical},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := tc.boot
+			got, err := (&bootChecker{}).Check(context.Background(), &collector.Snapshot{Devices: []collector.DeviceSnapshot{{ID: 1, BootStatus: &v}}})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, got.Status)
+			require.Equal(t, tc.wantLevel, got.Level)
+			require.Equal(t, "NPUBootIncomplete", got.ErrorName)
+			if tc.wantStatus == consts.StatusAbnormal {
+				require.Equal(t, "1", got.Device)
+				require.Equal(t, fmt.Sprint(tc.boot), got.Curr)
+			}
+		})
+	}
+	t.Run("boot status read failure is not reported by boot", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0}, BootByID: map[int]uint32{0: 3}, Errors: map[string]error{"boot_status:0": errors.New("boot unavailable")}}
+		snap, err := collector.New(m, nil, &config.AscendSpec{DeviceCount: 1}).Collect(context.Background())
+		require.NoError(t, err)
+		require.Nil(t, snap.Devices[0].BootStatus)
+		require.Contains(t, snap.Devices[0].Errors, collector.FieldError{Field: "boot_status", Error: "boot unavailable"})
+		got, err := (&bootChecker{}).Check(context.Background(), snap)
+		require.NoError(t, err)
+		require.Equal(t, consts.StatusNormal, got.Status, "a failed boot read leaves BootStatus nil and is reported by telemetry/collect, not as a wrong boot status")
+	})
+	t.Run("mock default boot status remains 16", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0}}
+		v, err := m.BootStatus(0)
+		require.NoError(t, err)
+		require.Equal(t, uint32(16), v)
+	})
+}
+
+func TestFaultCodeCheckerHealthNonZeroWithEmptyListHasDetail(t *testing.T) {
+	c := NewFaultCodeChecker(nil)
+	for _, tc := range []struct {
+		health uint32
+		level  string
+	}{
+		{1, consts.LevelWarning},
+		{2, consts.LevelCritical},
+		{3, consts.LevelCritical},
+		{7, consts.LevelCritical},
+	} {
+		got, err := c.Check(context.Background(), &collector.Snapshot{
+			Devices: []collector.DeviceSnapshot{{ID: 2, Health: tc.health, HealthOK: true}},
+		})
+		require.NoError(t, err, tc.health)
+		require.Equal(t, consts.StatusAbnormal, got.Status, tc.health)
+		require.Equal(t, tc.level, got.Level, tc.health)
+		require.Equal(t, "2", got.Device, tc.health)
+		require.Contains(t, got.Detail, fmt.Sprintf("health=%d", tc.health), tc.health)
+		require.Contains(t, got.Detail, "fault code list is empty", tc.health)
+	}
+	// Health 0 with an empty list is normal and has no detail.
+	got, err := c.Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 2, Health: 0, HealthOK: true}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+}
+
+func TestTemperatureCheckerFillsCurrWhenUnconfigured(t *testing.T) {
+	t0, t7 := 60, 75
+	// No thresholds configured: observe only, Status normal, Curr carries the max.
+	got, err := (&temperatureChecker{spec: &config.AscendSpec{}}).Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, Temperature: &t0}, {ID: 7, Temperature: &t7}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+	require.Equal(t, consts.LevelInfo, got.Level)
+	require.Equal(t, "75", got.Curr)
+	// Nil spec is also safe.
+	got, err = (&temperatureChecker{}).Check(context.Background(), &collector.Snapshot{Devices: []collector.DeviceSnapshot{{ID: 0, Temperature: &t0}}})
+	require.NoError(t, err)
+	require.Equal(t, "60", got.Curr)
+}
+
+func TestPowerVoltageCheckerFillsCurrWhenUnconfigured(t *testing.T) {
+	p0, p3 := float32(100.5), float32(250.25)
+	v0, v3 := float32(0.75), float32(0.80)
+	got, err := (&powerVoltageChecker{spec: &config.AscendSpec{}}).Check(context.Background(), &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, Power: &p0, Voltage: &v0}, {ID: 3, Power: &p3, Voltage: &v3}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status)
+	require.Contains(t, got.Curr, "max power 250.2W")
+	require.Contains(t, got.Curr, "voltage 0.75-0.80V")
+	got, err = (&powerVoltageChecker{}).Check(context.Background(), &collector.Snapshot{Devices: []collector.DeviceSnapshot{{ID: 0, Power: &p0}}})
+	require.NoError(t, err)
+	require.Contains(t, got.Curr, "max power 100.5W")
+	require.NotContains(t, got.Curr, "voltage")
 }

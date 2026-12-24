@@ -3,7 +3,6 @@ ubnet:
     hrn5_count: 8
     ports_per_device: 17
     min_speed_gbps: 400
-    nic_driver: hinic5
     check_pfc: true
     ub_error_critical_delta: 0
   default:

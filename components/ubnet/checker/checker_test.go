@@ -169,9 +169,69 @@ func TestUBLostCheckerReportsPortListFailureAndHealthyIsNormal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
 	require.Equal(t, consts.LevelCritical, got.Level)
+	// Per design §6.2 a DCMI port-enumeration failure is a collection failure
+	// (UBCollectionFailed); ub_lost only reports positive evidence of a lost device.
+	require.Equal(t, "UBCollectionFailed", got.ErrorName)
 	require.Equal(t, "1", got.Device)
 	require.Contains(t, got.Detail, "device 1 port enumeration failed")
 	require.Contains(t, got.Detail, "port_list failed with DCMI code -1")
+}
+
+func TestUBLostReportsCollectionFailedForFailedSources(t *testing.T) {
+	sysfsFailed := &collector.Snapshot{
+		Collection: map[string]collector.CollectionState{"sysfs": {Error: "no hrn5 ports found"}},
+	}
+	got, err := (&ubLostChecker{spec: &config.UbnetSpec{HRN5Count: 8, PortsPerDevice: 17}}).Check(context.Background(), sysfsFailed)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "UBCollectionFailed", got.ErrorName)
+	require.Contains(t, got.Detail, "cannot verify device count")
+	require.Contains(t, got.Detail, "no hrn5 ports found")
+
+	portsFailed := &collector.Snapshot{
+		Collection: map[string]collector.CollectionState{
+			"sysfs": {Success: true},
+			"ports": {Error: "DCMI enumerated 0 devices"},
+		},
+	}
+	got, err = (&ubLostChecker{spec: &config.UbnetSpec{HRN5Count: 8, PortsPerDevice: 17}}).Check(context.Background(), portsFailed)
+	require.NoError(t, err)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "UBCollectionFailed", got.ErrorName)
+	require.Contains(t, got.Detail, "DCMI enumerated 0 devices")
+
+	// With the sources healthy, the same empty snapshot is positive evidence of
+	// a lost device (hrn5 count below spec, no UB ports).
+	healthySources := &collector.Snapshot{Collection: map[string]collector.CollectionState{"sysfs": {Success: true}, "ports": {Success: true}}}
+	got, err = (&ubLostChecker{spec: &config.UbnetSpec{HRN5Count: 8, PortsPerDevice: 17}}).Check(context.Background(), healthySources)
+	require.NoError(t, err)
+	require.Equal(t, "UBDeviceLost", got.ErrorName)
+	require.Contains(t, got.Detail, "expected 8 hrn5 ports")
+	require.Contains(t, got.Detail, "no UB ports found")
+}
+
+func TestUBLostOnlyReportsPositiveEvidence(t *testing.T) {
+	c := &ubLostChecker{spec: &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 2}}
+	// Device 1 PortList failed: that is collection, not a lost device.
+	s := &collector.Snapshot{
+		Collection: map[string]collector.CollectionState{"sysfs": {Success: true}, "ports": {Success: true}},
+		HostPorts:  []collector.HostPortSnapshot{{Name: "hrn5_0"}},
+		Devices: []collector.DeviceSnapshot{
+			{ID: 0, PortListOK: true, PortCount: 2},
+			{ID: 1, PortListOK: false},
+		},
+	}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, "UBCollectionFailed", got.ErrorName)
+
+	// Port count mismatch on a device whose enumeration succeeded stays UBDeviceLost.
+	s.Devices[1] = collector.DeviceSnapshot{ID: 1, PortListOK: true, PortCount: 1}
+	got, err = c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, "UBDeviceLost", got.ErrorName)
+	require.Contains(t, got.Detail, "has 1 ports, expected 2")
 }
 
 func TestUBLostCheckerDetectsZeroPorts(t *testing.T) {
@@ -342,4 +402,49 @@ func TestJudgedNICFieldsPassCollectorFilter(t *testing.T) {
 	for _, name := range nicErrorFields {
 		require.True(t, collector.KeepNICCounter(name), name)
 	}
+}
+
+func TestUBCollectCheckerSurfacesPartialFailuresAsInfo(t *testing.T) {
+	c := &ubCollectChecker{}
+	s := &collector.Snapshot{
+		HostPorts: []collector.HostPortSnapshot{{Name: "hrn5_0"}},
+		Collection: map[string]collector.CollectionState{
+			"sysfs": {Success: true}, "ports": {Success: true}, "link": {Success: true},
+			"counters": {Success: true, Partial: true, PartialErrors: 1},
+			"nic":      {Success: true},
+		},
+	}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusNormal, got.Status, "a partial failure is not Critical")
+	require.Equal(t, consts.LevelInfo, got.Level)
+	require.Contains(t, got.Detail, "partial read failures: counters 1")
+}
+
+func TestUBLinkCheckerReportsEmptyStatusOnHealthyDevInfo(t *testing.T) {
+	c := NewUBLinkChecker()
+	// Device 1's dev_info succeeded but the port has no link status: that is
+	// unknown, counted as a reported problem at Warning level, never silently UP.
+	s := &collector.Snapshot{
+		Devices: []collector.DeviceSnapshot{{ID: 0, DevInfoOK: true}, {ID: 1, DevInfoOK: true}},
+		Ports: []collector.PortSnapshot{
+			upPort(0, 0, 0, 0),
+			{Key: collector.PortKey{Device: 1, UDie: 0, Port: 2}},
+		},
+	}
+	got, err := c.Check(context.Background(), s)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Equal(t, "1/0/2", got.Device)
+	require.Contains(t, got.Detail, "link status unknown")
+
+	// The same holds when the device is not listed at all in Devices (cannot be
+	// assumed failed dev_info).
+	s2 := &collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 5, UDie: 0, Port: 0}}}}
+	got, err = c.Check(context.Background(), s2)
+	require.NoError(t, err)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelWarning, got.Level)
+	require.Equal(t, "5/0/0", got.Device)
 }

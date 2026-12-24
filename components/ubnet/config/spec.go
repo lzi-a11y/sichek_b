@@ -33,7 +33,6 @@ type UbnetSpec struct {
 	HRN5Count            int    `json:"hrn5_count" yaml:"hrn5_count"`
 	PortsPerDevice       int    `json:"ports_per_device" yaml:"ports_per_device"`
 	MinSpeedGbps         int    `json:"min_speed_gbps" yaml:"min_speed_gbps"`
-	NICDriver            string `json:"nic_driver" yaml:"nic_driver"`
 	CheckPFC             bool   `json:"check_pfc" yaml:"check_pfc"`
 	UBErrorCriticalDelta uint64 `json:"ub_error_critical_delta" yaml:"ub_error_critical_delta"`
 }

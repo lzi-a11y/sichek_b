@@ -36,14 +36,23 @@ func (c *temperatureChecker) Check(_ context.Context, data any) (*common.Checker
 		return nil, fmt.Errorf("expected ascend snapshot")
 	}
 	r := normal(c.Name(), "NPUTemperatureHigh")
+	// Unconfigured thresholds are observe-only: Status=normal, Curr carries the
+	// highest temperature observed (design §6.1).
 	if c.spec == nil || (c.spec.Temperature.WarningC == nil && c.spec.Temperature.CriticalC == nil) {
+		if max, ok := maxTemperature(s); ok {
+			r.Curr = strconv.Itoa(max)
+		}
 		return r, nil
 	}
 	level := consts.LevelInfo
 	var devices, details []string
+	maxTemp, haveMax := 0, false
 	for _, d := range s.Devices {
 		if d.Temperature == nil {
 			continue
+		}
+		if !haveMax || *d.Temperature > maxTemp {
+			maxTemp, haveMax = *d.Temperature, true
 		}
 		v := float64(*d.Temperature)
 		devLevel := consts.LevelInfo
@@ -67,5 +76,21 @@ func (c *temperatureChecker) Check(_ context.Context, data any) (*common.Checker
 		r.Device = strings.Join(devices, ",")
 		r.Detail = strings.Join(details, "; ")
 	}
+	if haveMax {
+		r.Curr = strconv.Itoa(maxTemp)
+	}
 	return r, nil
+}
+
+func maxTemperature(s *collector.Snapshot) (int, bool) {
+	max, ok := 0, false
+	for _, d := range s.Devices {
+		if d.Temperature == nil {
+			continue
+		}
+		if !ok || *d.Temperature > max {
+			max, ok = *d.Temperature, true
+		}
+	}
+	return max, ok
 }

@@ -18,6 +18,7 @@ package collector
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -92,36 +93,37 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.round++
 	c.mu.Unlock()
 	defer func() { c.mu.Lock(); c.inFlight = false; c.mu.Unlock() }()
-	out, err := c.collectOnce(ctx)
+	out := c.collectOnce(ctx)
 	c.mu.Lock()
-	if err == nil {
-		// Rounds without the slow sweep have no "speed" key: carry the last
-		// sweep's state forward so the source series does not flap and a
-		// failed sweep stays failed until the next one (spec §5.3).
-		if _, ok := out.Collection["speed"]; !ok && c.last != nil {
-			if prev, ok := c.last.Collection["speed"]; ok {
-				out.Collection["speed"] = prev
-			}
+	// Rounds without the slow sweep have no "speed" key: carry the last
+	// sweep's state forward so the source series does not flap and a
+	// failed sweep stays failed until the next one (spec §5.3).
+	if _, ok := out.Collection["speed"]; !ok && c.last != nil {
+		if prev, ok := c.last.Collection["speed"]; ok {
+			out.Collection["speed"] = prev
 		}
-		out.StaleRounds = 0
-		c.last = clone(out)
-		c.staleRounds = 0
-	} else if c.last != nil {
-		fallback := clone(c.last)
-		fallback.Stale = true
-		c.staleRounds++
-		fallback.StaleRounds = c.staleRounds
-		out = fallback
 	}
+	out.StaleRounds = 0
+	c.last = clone(out)
+	c.staleRounds = 0
 	c.mu.Unlock()
-	return out, err
+	return out, nil
 }
-func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
+
+// collectOnce never fails: every read failure is recorded in the snapshot's
+// Collection states or per-device errors, so the caller always gets a snapshot.
+func (c *Collector) collectOnce(ctx context.Context) *Snapshot {
 	out := &Snapshot{Time: time.Now(), Collection: map[string]CollectionState{}}
+	// Network driver/firmware version: one call per round, report-only (design
+	// §5.3); a failure leaves the fields empty and fails no source.
+	if v, err := c.hccn.Version(ctx, 0); err == nil {
+		out.NetworkDriver = strings.TrimSpace(v.Driver)
+		out.NetworkFirmware = strings.TrimSpace(v.Firmware)
+	}
 	hosts, err := c.sysfs.Ports()
 	if err != nil {
 		out.Collection["sysfs"] = CollectionState{Error: err.Error()}
-		return out, nil
+		return out
 	}
 	out.Collection["sysfs"] = CollectionState{Success: true, LastSuccess: time.Now()}
 	nicFailed := 0
@@ -153,16 +155,16 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	if len(hosts) > 0 && nicFailed >= len(hosts) {
 		out.Collection["nic"] = CollectionState{Error: fmt.Sprintf("ethtool stats read failed on %d/%d ports", nicFailed, len(hosts))}
 	} else {
-		out.Collection["nic"] = CollectionState{Success: true, LastSuccess: time.Now()}
+		out.Collection["nic"] = partialState(len(hosts), nicFailed)
 	}
 	ids, err := c.dcmi.DeviceList()
 	if err != nil {
 		out.Collection["ports"] = CollectionState{Error: err.Error()}
-		return out, nil
+		return out
 	}
 	if len(ids) == 0 && c.spec != nil && c.spec.HRN5Count > 0 {
 		out.Collection["ports"] = CollectionState{Error: "DCMI enumerated 0 devices"}
-		return out, nil
+		return out
 	}
 	out.Devices = make([]DeviceSnapshot, len(ids))
 	devicePorts := make([][]PortSnapshot, len(ids))
@@ -258,7 +260,7 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	if len(out.Ports) > 0 && statsFailed >= len(out.Ports) {
 		out.Collection["counters"] = CollectionState{Error: fmt.Sprintf("port stats read failed on %d/%d ports", statsFailed, len(out.Ports))}
 	} else {
-		out.Collection["counters"] = CollectionState{Success: true, LastSuccess: time.Now()}
+		out.Collection["counters"] = partialState(len(out.Ports), statsFailed)
 	}
 	// Same all-fail rule as ports/link/counters/nic (spec §6.2: collect flags
 	// hccn_tool only when it cannot run or every call failed); a single port's
@@ -267,10 +269,10 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		if speedFailed >= speedAttempted {
 			out.Collection["speed"] = CollectionState{Error: fmt.Sprintf("speed read failed on %d/%d ports", speedFailed, speedAttempted)}
 		} else {
-			out.Collection["speed"] = CollectionState{Success: true, LastSuccess: time.Now()}
+			out.Collection["speed"] = partialState(speedAttempted, speedFailed)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // backfillSpeed copies the last successful slow-sweep sample onto every port
@@ -386,7 +388,23 @@ func collectionState(total, failed int, prefix string) CollectionState {
 	if total > 0 && failed >= total {
 		return CollectionState{Error: fmt.Sprintf("%s on %d/%d devices", prefix, failed, total)}
 	}
-	return CollectionState{Success: true, LastSuccess: time.Now()}
+	state := CollectionState{Success: true, LastSuccess: time.Now()}
+	if total > 0 && failed > 0 {
+		state.Partial = true
+		state.PartialErrors = failed
+	}
+	return state
+}
+
+// partialState returns a successful state that records a partial failure when
+// some but not all of total failed.
+func partialState(total, failed int) CollectionState {
+	state := CollectionState{Success: true, LastSuccess: time.Now()}
+	if total > 0 && failed > 0 {
+		state.Partial = true
+		state.PartialErrors = failed
+	}
+	return state
 }
 func countDevices(devices []DeviceSnapshot, pred func(DeviceSnapshot) bool) int {
 	n := 0
