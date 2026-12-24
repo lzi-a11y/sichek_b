@@ -1,6 +1,21 @@
 #ifndef SICHEK_DCMI_V2_ABI_H
 #define SICHEK_DCMI_V2_ABI_H
 
+/*
+ * Provenance and licence.
+ *
+ * This file was written for sichek to declare only the DCMI v2 types and
+ * prototypes that sichek calls, laid out to match the vendor header shipped
+ * on the Ascend 950DT node (/usr/local/Ascend/driver/include/
+ * dcmi_interface_api.h, CANN Open Software License Agreement 2.0,
+ * Copyright (c) 2026 Huawei).
+ *
+ * No vendor comments or other vendor text were copied; the ABI field names
+ * and types are facts about the driver interface.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 
