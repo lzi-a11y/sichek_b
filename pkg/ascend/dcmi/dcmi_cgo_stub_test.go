@@ -1,14 +1,21 @@
 package dcmi
 
 import (
+	_ "embed"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+//go:embed include/dcmi_v2_abi.h
+var dcmiHeaderSource []byte
 
 // stubDCMISource implements just enough of the dcmiv2_* surface for the cgo
 // loader to exercise the real binding. Counter fields are stamped with values
@@ -62,23 +69,47 @@ int dcmiv2_get_port_pkt_stats_info(int dev, struct dcmi_ub_port_info *p, struct 
 }
 `
 
+// stubCompiler locates the C compiler used to build the stub shared library.
+// It honours $CC (the same way cgo does), then falls back to gcc and cc.
+func stubCompiler() (string, []string, error) {
+	looked := make([]string, 0, 3)
+	if cc := strings.TrimSpace(os.Getenv("CC")); cc != "" {
+		fields := strings.Fields(cc)
+		looked = append(looked, fields[0])
+		if p, err := exec.LookPath(fields[0]); err == nil {
+			return p, fields[1:], nil
+		}
+	}
+	for _, name := range []string{"gcc", "cc"} {
+		looked = append(looked, name)
+		if p, err := exec.LookPath(name); err == nil {
+			return p, nil, nil
+		}
+	}
+	return "", nil, fmt.Errorf("no C compiler found (looked for %s)", strings.Join(looked, ", "))
+}
+
 func buildStubDCMILibrary(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS != "linux" {
 		t.Skip("stub shared library test is linux-only")
 	}
-	gcc, err := exec.LookPath("gcc")
+	compiler, extraFlags, err := stubCompiler()
 	if err != nil {
-		t.Skip("gcc not available: cannot build stub libdcmi.so")
+		t.Skip(err.Error() + ": cannot build stub libdcmi.so")
 	}
-	_, file, _, ok := runtime.Caller(0)
-	require.True(t, ok)
-	pkgDir := filepath.Dir(file)
 	dir := t.TempDir()
+	includeDir := filepath.Join(dir, "include")
+	require.NoError(t, os.MkdirAll(includeDir, 0o700))
+	// The header is embedded so the test also works under `go test -trimpath`,
+	// where runtime.Caller paths are not real filesystem paths.
+	require.NoError(t, os.WriteFile(filepath.Join(includeDir, "dcmi_v2_abi.h"), dcmiHeaderSource, 0o600))
 	src := filepath.Join(dir, "stub_dcmi.c")
 	so := filepath.Join(dir, "libdcmi_stub.so")
 	require.NoError(t, os.WriteFile(src, []byte(stubDCMISource), 0o600))
-	cmd := exec.Command(gcc, "-shared", "-fPIC", "-Wall", "-Wextra", "-I", filepath.Join(pkgDir, "include"), "-o", so, src)
+	args := append([]string{}, extraFlags...)
+	args = append(args, "-shared", "-fPIC", "-Wall", "-Wextra", "-I", includeDir, "-o", so, src)
+	cmd := exec.Command(compiler, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("build stub shared library: %v\n%s", err, out)
@@ -90,7 +121,10 @@ func TestCgoBindingAgainstStubLibrary(t *testing.T) {
 	so := buildStubDCMILibrary(t)
 	d, err := Open(so)
 	require.NoError(t, err)
-	defer d.Close() // clears the package-level dlopen handle so later tests are unaffected
+	// Close zeroes the package-level dlopen handle and clears every loaded
+	// function pointer, so later tests (and post-Close calls) see the
+	// unsupported error instead of a stale pointer into the unloaded library.
+	defer d.Close()
 
 	ids, err := d.DeviceList()
 	require.NoError(t, err)
@@ -116,4 +150,29 @@ func TestCgoBindingAgainstStubLibrary(t *testing.T) {
 	require.Equal(t, uint64(1039), stats.CRCErrorSum)
 	require.Equal(t, uint64(1042), stats.CoreMIBRxPFCPkts)
 	require.Equal(t, uint64(1048), stats.RXDMAICRCErrQueue0)
+}
+
+func TestClosedHandleReturnsUnsupportedInsteadOfCrashing(t *testing.T) {
+	so := buildStubDCMILibrary(t)
+	d, err := Open(so)
+	require.NoError(t, err)
+	d.Close()
+	d.Close() // idempotent: a second Close must be a no-op
+
+	ids, err := d.DeviceList()
+	require.Error(t, err)
+	require.Nil(t, ids)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
+
+	_, err = d.PortList(3)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
+
+	_, err = d.PortPktStats(3, 1, 7)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
+
+	_, err = d.MultiUtil(3)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
 }

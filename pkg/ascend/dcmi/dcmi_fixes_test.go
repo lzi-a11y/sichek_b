@@ -78,15 +78,64 @@ func TestPortStatCounterNamesComeFromABI(t *testing.T) {
 		require.False(t, seen[name], "duplicate counter name %s", name)
 		seen[name] = true
 	}
-	// Pin a few positions so an accidental reordering is caught by the test
-	// suite even if the compile-time offset assertions are ever weakened.
-	require.Equal(t, "ub_glb_ipv4_pkt_cnt_rx", portStatCounterNames[0])
-	require.Equal(t, "drop_ind_cnt_rx", portStatCounterNames[9])
-	require.Equal(t, "retry_req_sum", portStatCounterNames[37])
-	require.Equal(t, "crc_error_sum", portStatCounterNames[39])
-	require.Equal(t, "core_mib_rxpfcpkts", portStatCounterNames[42])
-	require.Equal(t, "rxdma_icrc_err_cnt_queue_0", portStatCounterNames[48])
-	require.Equal(t, "rxdma_icrc_err_cnt_queue_3", portStatCounterNames[51])
+	// Independent expectation of the complete ABI order: any transposition in
+	// the single X-macro list changes either the struct layout (compile-time
+	// offset assertions fail) or this ordering check.
+	expected := []string{
+		"ub_glb_ipv4_pkt_cnt_rx",
+		"ub_glb_ipv6_pkt_cnt_rx",
+		"unic_ipv4_pkt_cnt_rx",
+		"unic_ipv6_pkt_cnt_rx",
+		"ub_clan_pkt_cnt_rx",
+		"ub_umoc_ctph_cnt_rx",
+		"ub_umoc_ntph_cnt_rx",
+		"ub_mem_pkt_cnt_rx",
+		"unknown_pkt_cnt_rx",
+		"drop_ind_cnt_rx",
+		"err_ind_cnt_rx",
+		"to_host_pkt_cnt_rx",
+		"to_imp_pkt_cnt_rx",
+		"to_mar_pkt_cnt_rx",
+		"to_link_pkt_cnt_rx",
+		"to_noc_pkt_cnt_rx",
+		"route_err_cnt_rx",
+		"out_err_cnt_rx",
+		"length_err_cnt_rx",
+		"rx_busi_flit_num",
+		"rx_send_ack_flit",
+		"ub_glb_ipv4_pkt_cnt_tx",
+		"ub_glb_ipv6_pkt_cnt_tx",
+		"unic_ipv4_pkt_cnt_tx",
+		"unic_ipv6_pkt_cnt_tx",
+		"ub_clan_pkt_cnt_tx",
+		"ub_umoc_ctph_cnt_tx",
+		"ub_umoc_ntph_cnt_tx",
+		"ub_mem_pkt_cnt_tx",
+		"unknown_pkt_cnt_tx",
+		"drop_ind_cnt_tx",
+		"err_ind_cnt_tx",
+		"lpbk_ind_cnt_tx",
+		"out_err_cnt_tx",
+		"length_err_cnt_tx",
+		"tx_busi_flit_num",
+		"tx_recv_ack_flit",
+		"retry_req_sum",
+		"retry_ack_sum",
+		"crc_error_sum",
+		"core_mib_rxpausepkts",
+		"core_mib_txpausepkts",
+		"core_mib_rxpfcpkts",
+		"core_mib_txpfcpkts",
+		"core_mib_rxbadpkts",
+		"core_mib_txbadpkts",
+		"core_mib_rxbadoctets",
+		"core_mib_txbadoctets",
+		"rxdma_icrc_err_cnt_queue_0",
+		"rxdma_icrc_err_cnt_queue_1",
+		"rxdma_icrc_err_cnt_queue_2",
+		"rxdma_icrc_err_cnt_queue_3",
+	}
+	require.Equal(t, expected, portStatCounterNames)
 }
 
 func TestDecodeDeviceListDriverErrorIsDcmiError(t *testing.T) {

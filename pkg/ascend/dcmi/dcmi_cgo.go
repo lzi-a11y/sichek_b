@@ -5,6 +5,7 @@ package dcmi
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "include/dcmi_v2_abi.h"
 
@@ -66,7 +67,34 @@ static int sichek_dcmi_open(const char *path) {
     LOAD(fn_driver_version, int (*)(char *, unsigned int), "dcmiv2_get_driver_version");
     return 0;
 }
-static void sichek_dcmi_close(void) { if (sichek_dcmi_handle) dlclose(sichek_dcmi_handle); sichek_dcmi_handle = NULL; }
+static void sichek_dcmi_close(void) {
+    if (sichek_dcmi_handle) dlclose(sichek_dcmi_handle);
+    sichek_dcmi_handle = NULL;
+    fn_init = NULL;
+    fn_device_list = NULL;
+    fn_health = NULL;
+    fn_error_codes = NULL;
+    fn_error_info = NULL;
+    fn_temperature = NULL;
+    fn_power = NULL;
+    fn_voltage = NULL;
+    fn_hbm = NULL;
+    fn_ecc = NULL;
+    fn_multi_util = NULL;
+    fn_boot = NULL;
+    fn_board = NULL;
+    fn_chip = NULL;
+    fn_elabel = NULL;
+    fn_mainboard = NULL;
+    fn_die = NULL;
+    fn_component_version = NULL;
+    fn_port_count = NULL;
+    fn_port_list = NULL;
+    fn_port_stats = NULL;
+    fn_driver_health = NULL;
+    fn_dcmi_version = NULL;
+    fn_driver_version = NULL;
+}
 static int sichek_dcmi_init(void) { return REQUIRED(fn_init) ? -8255 : fn_init(); }
 static int sichek_dcmi_device_list(int *ids, int *count, int max) { return REQUIRED(fn_device_list) ? -8255 : fn_device_list(ids, count, max); }
 static int sichek_dcmi_health(int id, unsigned int *v) { return REQUIRED(fn_health) ? -8255 : fn_health(id, v); }
@@ -151,7 +179,9 @@ func currentABISizes() abiSizes {
 	return abiSizes{uintptr(C.sichek_sizeof_ecc()), uintptr(C.sichek_sizeof_hbm()), uintptr(C.sichek_sizeof_port_stats())}
 }
 func (d *Dynamic) open(path string) error {
-	if C.sichek_dcmi_open(C.CString(path)) != 0 {
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	if C.sichek_dcmi_open(cPath) != 0 {
 		return fmt.Errorf("dlopen %s failed", path)
 	}
 	return nil
