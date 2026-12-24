@@ -3,13 +3,18 @@ package ubnet
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/scitix/sichek/components/common"
+	"github.com/scitix/sichek/components/ubnet/checker"
 	"github.com/scitix/sichek/components/ubnet/collector"
 	"github.com/scitix/sichek/components/ubnet/config"
 	"github.com/scitix/sichek/consts"
+	"github.com/scitix/sichek/pkg/ascend/dcmi"
+	"github.com/scitix/sichek/pkg/ascend/hccn"
+	"github.com/scitix/sichek/pkg/ascend/sysfs"
 	"github.com/stretchr/testify/require"
 )
 
@@ -25,7 +30,7 @@ func TestFormatSummaryShowsUBOverviewAndCheckers(t *testing.T) {
 		hosts[i].State = "4: ACTIVE"
 		hosts[i].PhysState = "5: LinkUp"
 	}
-	text := formatSummary(&collector.Snapshot{Ports: ports, HostPorts: hosts}, result)
+	text := formatSummary(&collector.Snapshot{Ports: ports, HostPorts: hosts}, result, 400)
 	require.Contains(t, text, "UB ports: 136/136 UP")
 	require.Contains(t, text, "Speed: 136/136 at >=400Gbps")
 	require.Contains(t, text, "hrn5: 8/8")
@@ -35,7 +40,7 @@ func TestFormatSummaryShowsUBOverviewAndCheckers(t *testing.T) {
 
 func TestFormatSummaryShowsUBAbnormalPort(t *testing.T) {
 	result := &common.Result{Checkers: []*common.CheckerResult{{Name: "ub_link", ErrorName: "UBPortDown", Status: "abnormal", Level: "critical", Device: "2/1/4", Detail: "2 UB ports are down"}}}
-	text := formatSummary(&collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 2, UDie: 1, Port: 4}, LinkStatus: "DOWN"}}}, result)
+	text := formatSummary(&collector.Snapshot{Ports: []collector.PortSnapshot{{Key: collector.PortKey{Device: 2, UDie: 1, Port: 4}, LinkStatus: "DOWN"}}}, result, 400)
 	require.Contains(t, text, "CRITICAL")
 	require.Contains(t, text, "device=2/1/4")
 	require.Contains(t, text, "2 UB ports are down")
@@ -70,4 +75,170 @@ func TestHealthCheckWithInitErrReportsCriticalWithoutGoError(t *testing.T) {
 	require.Equal(t, res, cached)
 	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameUbnet, time.Second, comp.HealthCheck)
 	require.NoError(t, comp.Stop())
+}
+
+func TestFormatSummaryUsesSpecSpeedThreshold(t *testing.T) {
+	result := &common.Result{Checkers: []*common.CheckerResult{{Name: "ub_speed", ErrorName: "UBPortSpeedDegraded", Status: "normal", Level: "info"}}}
+	ports := []collector.PortSnapshot{{LinkStatus: "UP", SpeedGbps: 200}, {LinkStatus: "UP", SpeedGbps: 400}}
+	text := formatSummary(&collector.Snapshot{Ports: ports}, result, 200)
+	require.Contains(t, text, "Speed: 2/2 at >=200Gbps")
+	require.NotContains(t, text, "400Gbps")
+
+	text = formatSummary(&collector.Snapshot{Ports: ports}, result, 400)
+	require.Contains(t, text, "Speed: 1/2 at >=400Gbps")
+}
+
+func TestSlowEveryFromConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		slow, query time.Duration
+		want        int
+	}{
+		{"1m over 30s", time.Minute, 30 * time.Second, 2},
+		{"5m over 30s", 5 * time.Minute, 30 * time.Second, 10},
+		{"30s over 30s", 30 * time.Second, 30 * time.Second, 1},
+		{"45s over 30s rounds up", 45 * time.Second, 30 * time.Second, 2},
+		{"slower than query", 10 * time.Second, 30 * time.Second, 1},
+		{"zero slow falls back to 1", 0, 30 * time.Second, 1},
+		{"zero query falls back to 1", time.Minute, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, slowEveryRounds(tc.slow, tc.query))
+		})
+	}
+}
+
+type ubnetFakeDCMI struct {
+	*dcmi.Mock
+	mu    sync.Mutex
+	stats int
+}
+
+func (d *ubnetFakeDCMI) PortPktStats(id, udie, port int) (dcmi.PortPktStats, error) {
+	d.mu.Lock()
+	d.stats++
+	n := d.stats
+	d.mu.Unlock()
+	if n == 1 {
+		return dcmi.PortPktStats{CRCErrorSum: 10}, nil
+	}
+	return dcmi.PortPktStats{CRCErrorSum: 14}, nil
+}
+func (d *ubnetFakeDCMI) statsCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stats
+}
+
+type ubnetFakeHCCN struct{ devCalls, speedCalls int }
+
+func (f *ubnetFakeHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
+	f.devCalls++
+	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
+}
+func (f *ubnetFakeHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
+	f.speedCalls++
+	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
+}
+func (f *ubnetFakeHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
+	return hccn.VersionInfo{}, nil
+}
+
+type ubnetFakeSysfs struct{}
+
+func (ubnetFakeSysfs) Ports() ([]sysfs.Port, error) {
+	return []sysfs.Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Netdev: "ens0f0"}}, nil
+}
+func (ubnetFakeSysfs) NetdevState(string) (string, error) { return "up", nil }
+func (ubnetFakeSysfs) DavinciCount() int                  { return 1 }
+
+type ubnetFakeStats struct{ calls int }
+
+func (s *ubnetFakeStats) Stats(context.Context, string) (map[string]uint64, error) {
+	s.calls++
+	return map[string]uint64{"rx_crc_errors": uint64(s.calls * 3)}, nil
+}
+
+func newTestUbnetComponent(t *testing.T, d dcmi.Interface, runner hccn.Runner, stats collector.StatsReader, window time.Duration) *component {
+	t.Helper()
+	cfg := &config.UbnetUserConfig{Ubnet: config.DefaultConfig()}
+	cfg.Ubnet.EnableMetrics = false
+	cfg.Ubnet.OneShotDeltaWindow = common.Duration{Duration: window}
+	spec := &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1, MinSpeedGbps: 400}
+	return &component{
+		ctx: context.Background(), cancel: func() {},
+		cfg:         cfg,
+		collector:   collector.New(d, runner, ubnetFakeSysfs{}, stats, spec, 10),
+		checkers:    checker.NewCheckers(spec),
+		spec:        spec,
+		cacheBuffer: make([]*common.Result, 2),
+		cacheInfo:   make([]common.Info, 2),
+	}
+}
+
+func ubnetFindChecker(r *common.Result, name string) *common.CheckerResult {
+	for _, c := range r.Checkers {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestOneShotHealthCheckSamplesTwiceAndFlagsCounterDelta(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	runner := &ubnetFakeHCCN{}
+	stats := &ubnetFakeStats{}
+	comp := newTestUbnetComponent(t, d, runner, stats, 30*time.Millisecond)
+	start := time.Now()
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
+	require.Equal(t, 2, d.statsCalls())
+	require.Equal(t, 1, runner.devCalls)
+	require.Equal(t, 1, runner.speedCalls)
+	require.Equal(t, 2, stats.calls)
+	errs := ubnetFindChecker(res, "ub_errors")
+	require.NotNil(t, errs)
+	require.Equal(t, consts.StatusAbnormal, errs.Status)
+	require.Equal(t, consts.LevelWarning, errs.Level)
+	info, err := comp.LastInfo()
+	require.NoError(t, err)
+	snap, ok := info.(*collector.Snapshot)
+	require.True(t, ok)
+	require.Equal(t, uint64(4), snap.Ports[0].CounterDelta["crc_error_sum"])
+}
+
+func TestOneShotHealthCheckDisabledWindowUsesBaseline(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 0)
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, d.statsCalls())
+	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
+}
+
+func TestDaemonHealthCheckDoesNotResample(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 10*time.Second)
+	comp.started.Store(true)
+	start := time.Now()
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, 1, d.statsCalls())
+	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
+}
+
+func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := comp.HealthCheck(ctx)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, 1, d.statsCalls())
+	require.Equal(t, consts.StatusNormal, ubnetFindChecker(res, "ub_errors").Status)
 }

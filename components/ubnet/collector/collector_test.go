@@ -15,7 +15,7 @@ import (
 func TestCollectorFiltersModeTwoAndCollectsPortStats(t *testing.T) {
 	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}, {Mode: 2, UDie: 1, Port: 8}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}
 	runner := fakeHCCN{dev: map[int]hccn.DevInfo{0: {Device: 0, Ports: []hccn.LinkInfo{{Device: 0, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}}}
-	c := New(m, runner, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Rate: "400 Gb/sec", Netdev: "ens0f0"}}}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1})
+	c := New(m, runner, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Rate: "400 Gb/sec", Netdev: "ens0f0"}}}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}, 10)
 	got, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.Len(t, got.Ports, 1)
@@ -47,7 +47,7 @@ func (fakeStats) Stats(context.Context, string) (map[string]uint64, error) {
 func TestCollectorLegacyFallbackCountersAndCounterDelta(t *testing.T) {
 	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}
 	runner := fakeHCCN{dev: map[int]hccn.DevInfo{0: {Device: 0, Ports: []hccn.LinkInfo{{Device: 0, UDie: 1, Port: 0, LinkStatus: "UP"}}}}}
-	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1})
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}, 10)
 	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), first.Ports[0].CounterDelta["crc_error_sum"])
@@ -62,7 +62,7 @@ func TestCollectorLegacyFallbackCountersAndCounterDelta(t *testing.T) {
 func TestCollectorDevInfoFailureIsCollectionErrorOnlyWhenAllFail(t *testing.T) {
 	m := &dcmi.Mock{IDs: []int{0, 1}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 0, Port: 0}}, 1: {{Mode: 0, UDie: 0, Port: 0}}}}
 	runner := errorHCCN{devErr: map[int]error{0: errors.New("dev info failed"), 1: errors.New("dev info failed")}}
-	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1})
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
 	got, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.False(t, got.Collection["link"].Success)
@@ -76,7 +76,7 @@ func TestCollectorDevInfoFailureIsCollectionErrorOnlyWhenAllFail(t *testing.T) {
 	}
 
 	runnerOne := errorHCCN{devErr: map[int]error{0: errors.New("dev info failed")}}
-	c2 := New(m, runnerOne, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1})
+	c2 := New(m, runnerOne, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
 	got2, err := c2.Collect(context.Background())
 	require.NoError(t, err)
 	require.True(t, got2.Collection["link"].Success)
@@ -84,7 +84,7 @@ func TestCollectorDevInfoFailureIsCollectionErrorOnlyWhenAllFail(t *testing.T) {
 
 func TestCollectorZeroDeviceListIsCollectionError(t *testing.T) {
 	m := &dcmi.Mock{}
-	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 8})
+	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 8}, 10)
 	got, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.False(t, got.Collection["ports"].Success)
@@ -93,7 +93,7 @@ func TestCollectorZeroDeviceListIsCollectionError(t *testing.T) {
 
 func TestCollectorStaleRoundsCountedOnReturnedSnapshot(t *testing.T) {
 	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0}}}}
-	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1})
+	c := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
 	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 0, first.StaleRounds)
@@ -119,7 +119,7 @@ func TestCollectorStaleRoundsCountedOnReturnedSnapshot(t *testing.T) {
 func TestCollectorHostCounterDelta(t *testing.T) {
 	m := &dcmi.Mock{}
 	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 4}}
-	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{})
+	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{}, 10)
 	first, err := c.Collect(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), first.HostPorts[0].CounterDelta["rx_crc_errors"])
@@ -160,4 +160,140 @@ func (e errorHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo,
 }
 func (e errorHCCN) Version(_ context.Context, _ int) (hccn.VersionInfo, error) {
 	return hccn.VersionInfo{}, nil
+}
+
+type countingHCCN struct {
+	devCalls   int
+	speedCalls int
+}
+
+func (f *countingHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
+	f.devCalls++
+	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
+}
+func (f *countingHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
+	f.speedCalls++
+	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
+}
+func (f *countingHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
+	return hccn.VersionInfo{}, nil
+}
+
+func TestSpeedSweepCadence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		slowEvery int
+		wantRuns  []int // 1-indexed rounds where speed must run
+	}{
+		{"every second round, first included", 2, []int{1, 3, 5}},
+		{"every round", 1, []int{1, 2, 3, 4, 5}},
+		{"every third round, first included", 3, []int{1, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}
+			runner := &countingHCCN{}
+			c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, tc.slowEvery)
+			want := map[int]bool{}
+			for _, r := range tc.wantRuns {
+				want[r] = true
+			}
+			seen := 0
+			for round := 1; round <= 5; round++ {
+				before := runner.speedCalls
+				_, err := c.Collect(context.Background())
+				require.NoError(t, err)
+				if runner.speedCalls > before {
+					require.True(t, want[round], "speed ran on unexpected round %d", round)
+					seen++
+				} else {
+					require.False(t, want[round], "speed did not run on round %d", round)
+				}
+			}
+			require.Equal(t, len(tc.wantRuns), seen)
+		})
+	}
+}
+
+func TestResampleOnlyReadsCountersAndComputesDelta(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}
+	runner := &countingHCCN{}
+	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 4}}
+	c := New(m, runner, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}, 1)
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	devCalls, speedCalls := runner.devCalls, runner.speedCalls
+	firstRound := c.round
+
+	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 17}
+	stats.values = map[string]uint64{"rx_crc_errors": 9}
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, devCalls, runner.devCalls)
+	require.Equal(t, speedCalls, runner.speedCalls)
+	require.Equal(t, firstRound, c.round)
+	require.Equal(t, uint64(17), second.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(7), second.Ports[0].CounterDelta["crc_error_sum"])
+	require.Equal(t, uint64(9), second.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(5), second.HostPorts[0].CounterDelta["rx_crc_errors"])
+	require.Equal(t, "UP", second.Ports[0].LinkStatus)
+	require.Equal(t, 400, second.Ports[0].SpeedGbps)
+	require.False(t, second.Time.Before(first.Time))
+}
+
+func TestResampleReadFailureKeepsValuesWithZeroDelta(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}
+	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 4}}
+	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	m.StatsByKey["0/1/0"] = dcmi.PortPktStats{CRCErrorSum: 20}
+	stats.err = errors.New("ethtool failed")
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Len(t, second.Ports, 1)
+	require.Equal(t, uint64(20), second.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(10), second.Ports[0].CounterDelta["crc_error_sum"])
+	require.Len(t, second.HostPorts, 1)
+	require.Equal(t, uint64(4), second.HostPorts[0].Counters["rx_crc_errors"])
+	require.Equal(t, uint64(0), second.HostPorts[0].CounterDelta["rx_crc_errors"])
+}
+
+func TestResamplePortReadFailureKeepsValuesWithZeroDelta(t *testing.T) {
+	m := &failingPortDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 10}}}}
+	c := New(m, fakeHCCN{}, fakeSysfs{}, &mutableStats{values: map[string]uint64{}}, &config.UbnetSpec{HRN5Count: 1}, 10)
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	m.fail = true
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Len(t, second.Ports, 1)
+	require.Equal(t, uint64(10), second.Ports[0].Counters["crc_error_sum"])
+	require.Equal(t, uint64(0), second.Ports[0].CounterDelta["crc_error_sum"])
+}
+
+type failingPortDCMI struct {
+	*dcmi.Mock
+	fail bool
+}
+
+func (f *failingPortDCMI) PortPktStats(id, udie, port int) (dcmi.PortPktStats, error) {
+	if f.fail {
+		return dcmi.PortPktStats{}, errors.New("pkt stats unavailable")
+	}
+	return f.Mock.PortPktStats(id, udie, port)
+}
+
+func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0}}}}
+	c := New(m, fakeHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0"}}}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	got, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.Stale)
 }

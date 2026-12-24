@@ -59,6 +59,62 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Unlock()
 	return out, err
 }
+
+// Resample re-reads only the ECC counters of the already-collected devices and
+// recomputes their deltas against the baseline stored by Collect. It is used
+// by one-shot mode to get a non-zero delta window without repeating the slow
+// DCMI calls (health, telemetry, versions). A resample does not advance the
+// collection round and keeps the same in-flight guard as Collect.
+func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
+	c.mu.Lock()
+	if c.inFlight {
+		if c.last == nil {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("ascend collection already in flight")
+		}
+		out := clone(c.last)
+		out.Stale = true
+		c.staleRounds++
+		out.StaleRounds = c.staleRounds
+		c.mu.Unlock()
+		return out, nil
+	}
+	c.inFlight = true
+	c.mu.Unlock()
+	defer func() { c.mu.Lock(); c.inFlight = false; c.mu.Unlock() }()
+	out := clone(c.last)
+	if ctx.Err() != nil {
+		return out, nil
+	}
+	previous := make(map[int]ECCDelta, len(out.ECCDelta))
+	for _, d := range out.ECCDelta {
+		previous[d.Device] = d
+	}
+	newDeltas := make([]ECCDelta, len(out.Devices))
+	var wg sync.WaitGroup
+	for i, dev := range out.Devices {
+		wg.Add(1)
+		go func(i, id int) {
+			defer wg.Done()
+			v, err := c.dcmi.ECC(id)
+			if err != nil {
+				if d, ok := previous[id]; ok {
+					newDeltas[i] = d
+				} else {
+					newDeltas[i] = ECCDelta{Device: id, Baseline: true}
+				}
+				return
+			}
+			ecc := dcmiECC{v.Enabled, v.SingleBit, v.DoubleBit, v.TotalSingleBit, v.TotalDoubleBit, v.SingleBitIsolatedPages, v.DoubleBitIsolatedPages}
+			out.Devices[i].ECC = &ecc
+			newDeltas[i] = *c.updateECCDelta(id, v)
+		}(i, dev.ID)
+	}
+	wg.Wait()
+	out.ECCDelta = newDeltas
+	out.Time = time.Now()
+	return out, nil
+}
 func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	out := &Snapshot{Time: time.Now(), ExpectedCount: c.spec.DeviceCount, Collection: map[string]CollectionState{}}
 	if c.dcmi == nil {

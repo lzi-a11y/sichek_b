@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scitix/sichek/components/common"
@@ -39,6 +40,10 @@ type component struct {
 	cacheInfo   []common.Info
 	currIndex   int
 	service     *common.CommonService
+	spec        *config.UbnetSpec
+	// started is set once Start() has been called. HealthCheck called before
+	// that is a one-shot CLI run and samples counters twice to observe deltas.
+	started atomic.Bool
 }
 
 var (
@@ -65,7 +70,7 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 	runner := hccn.NewRunner("", cfg.Ubnet.HCCNTimeout.Duration, cfg.Ubnet.HCCNMaxParallel)
 	checks := checker.NewCheckers(spec)
 	ctx, cancel := context.WithCancel(context.Background())
-	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ubmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize)}
+	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ubmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize), spec: spec}
 	// A missing or broken DCMI library must not prevent constructing the
 	// component: HealthCheck reports it as a Critical collection result so CLI
 	// prints FAIL and the daemon publishes a result instead of going silent.
@@ -77,11 +82,27 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 		comp.initErr = fmt.Errorf("init dcmi: %w", err)
 	} else {
 		comp.dcmi = d
-		comp.collector = collector.New(d, runner, sysfs.NewReader(""), nil, spec)
+		slowEvery := slowEveryRounds(cfg.Ubnet.SlowQueryInterval.Duration, cfg.Ubnet.QueryInterval.Duration)
+		comp.collector = collector.New(d, runner, sysfs.NewReader(""), nil, spec, slowEvery)
 	}
 	comp.service = common.NewCommonService(ctx, cfg, consts.ComponentNameUbnet, comp.GetTimeout(), comp.HealthCheck)
 	return comp, nil
 }
+
+// slowEveryRounds derives the slow-path cadence in collection rounds from the
+// configured intervals: ceil(slow / query), never below 1. Invalid or
+// non-positive intervals fall back to 1 so the slow path is never disabled.
+func slowEveryRounds(slow, query time.Duration) int {
+	if slow <= 0 || query <= 0 {
+		return 1
+	}
+	n := int((slow + query - 1) / query)
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
 func collectionFailedResult(err error) *common.Result {
 	checkerResult := &common.CheckerResult{
 		Name:      "collect",
@@ -110,6 +131,13 @@ func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
 		result := collectionFailedResult(err)
 		c.storeResult(result, info)
 		return result, nil
+	}
+	if !c.started.Load() && c.cfg.Ubnet.OneShotDeltaWindow.Duration > 0 {
+		if waitDuration(ctx, c.cfg.Ubnet.OneShotDeltaWindow.Duration) {
+			if resampled, resErr := c.collector.Resample(ctx); resErr == nil {
+				info = resampled
+			}
+		}
 	}
 	if c.cfg.Ubnet.EnableMetrics {
 		c.metrics.Export(info)
@@ -158,7 +186,23 @@ func (c *component) LastInfo() (common.Info, error) {
 	}
 	return c.cacheInfo[i], nil
 }
-func (c *component) Start() <-chan *common.Result { return c.service.Start() }
+func (c *component) Start() <-chan *common.Result {
+	c.started.Store(true)
+	return c.service.Start()
+}
+
+// waitDuration waits for d or until ctx is done. It returns true when the full
+// duration elapsed and false when the context was cancelled first.
+func waitDuration(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 func (c *component) Stop() error {
 	c.cancel()
 	if c.dcmi != nil {
@@ -189,21 +233,25 @@ func (c *component) PrintInfo(info common.Info, result *common.Result, summary b
 	if summary {
 		utils.PrintTitle("UBNet", "-")
 		if s, ok := info.(*collector.Snapshot); ok {
-			fmt.Print(formatSummary(s, result))
+			threshold := 0
+			if c.spec != nil {
+				threshold = c.spec.MinSpeedGbps
+			}
+			fmt.Print(formatSummary(s, result, threshold))
 		}
 	}
 	return pass
 }
 
-func formatSummary(s *collector.Snapshot, result *common.Result) string {
+func formatSummary(s *collector.Snapshot, result *common.Result, minSpeedGbps int) string {
 	var b strings.Builder
-	up, speed400, hrnUp := 0, 0, 0
+	up, speedOK, hrnUp := 0, 0, 0
 	for _, p := range s.Ports {
 		if strings.EqualFold(p.LinkStatus, "UP") {
 			up++
 		}
-		if p.SpeedGbps >= 400 {
-			speed400++
+		if p.SpeedGbps >= minSpeedGbps {
+			speedOK++
 		}
 	}
 	for _, p := range s.HostPorts {
@@ -221,7 +269,7 @@ func formatSummary(s *collector.Snapshot, result *common.Result) string {
 	if speedKnown == 0 {
 		b.WriteString("Speed: unavailable\n")
 	} else {
-		fmt.Fprintf(&b, "Speed: %d/%d at >=400Gbps\n", speed400, speedKnown)
+		fmt.Fprintf(&b, "Speed: %d/%d at >=%dGbps\n", speedOK, speedKnown, minSpeedGbps)
 	}
 	fmt.Fprintf(&b, "hrn5: %d/%d ACTIVE, LinkUp\n", hrnUp, len(s.HostPorts))
 	b.WriteString("Checkers:\n")

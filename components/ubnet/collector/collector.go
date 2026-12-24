@@ -42,11 +42,17 @@ type Collector struct {
 	slowEvery   int
 }
 
-func New(d dcmi.Interface, h hccn.Runner, s Sysfs, stats StatsReader, spec *config.UbnetSpec) *Collector {
+// New builds a collector. slowEvery is the cadence of the slow speed sweep:
+// the sweep runs when (round % slowEvery) == 0, and round is initialised to
+// slowEvery-1 so the first collection always includes it.
+func New(d dcmi.Interface, h hccn.Runner, s Sysfs, stats StatsReader, spec *config.UbnetSpec, slowEvery int) *Collector {
 	if stats == nil {
 		stats = ethtoolStats{}
 	}
-	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, previousNic: map[string]map[string]uint64{}, slowEvery: 10, round: 9}
+	if slowEvery < 1 {
+		slowEvery = 1
+	}
+	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, previousNic: map[string]map[string]uint64{}, slowEvery: slowEvery, round: slowEvery - 1}
 }
 func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
@@ -199,6 +205,77 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	if speedAttempted {
 		out.Collection["speed"] = CollectionState{Success: speedSuccess, LastSuccess: time.Now()}
 	}
+	return out, nil
+}
+
+// Resample re-reads only the port packet counters and NIC stats of the
+// already-enumerated devices and host ports, then recomputes their deltas
+// against the baselines stored by Collect. It skips DevInfo, Speed and all
+// enumeration, does not advance the collection round, and keeps the same
+// in-flight guard as Collect.
+func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
+	c.mu.Lock()
+	if c.inFlight {
+		if c.last == nil {
+			c.mu.Unlock()
+			return nil, fmt.Errorf("ubnet collection already in flight")
+		}
+		out := clone(c.last)
+		out.Stale = true
+		c.staleRounds++
+		out.StaleRounds = c.staleRounds
+		c.mu.Unlock()
+		return out, nil
+	}
+	c.inFlight = true
+	c.mu.Unlock()
+	defer func() { c.mu.Lock(); c.inFlight = false; c.mu.Unlock() }()
+	out := clone(c.last)
+	if ctx.Err() != nil {
+		return out, nil
+	}
+	for i := range out.HostPorts {
+		h := &out.HostPorts[i]
+		counters, err := c.stats.Stats(ctx, h.Netdev)
+		c.mu.Lock()
+		if err != nil || counters == nil {
+			for k := range h.CounterDelta {
+				h.CounterDelta[k] = 0
+			}
+		} else {
+			h.Counters = copyCounters(counters)
+			h.CounterDelta = delta(h.Counters, c.previousNic[h.Netdev])
+			c.previousNic[h.Netdev] = copyCounters(h.Counters)
+		}
+		c.mu.Unlock()
+	}
+	var wg sync.WaitGroup
+	for i := range out.Ports {
+		p := &out.Ports[i]
+		key := p.Key
+		wg.Add(1)
+		go func(i int, p *PortSnapshot, key PortKey) {
+			defer wg.Done()
+			stats, err := c.dcmi.PortPktStats(key.Device, key.UDie, key.Port)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if err != nil {
+				for k := range p.CounterDelta {
+					p.CounterDelta[k] = 0
+				}
+				return
+			}
+			if len(stats.Counters) > 0 {
+				p.Counters = copyCounters(stats.Counters)
+			} else {
+				p.Counters = map[string]uint64{"crc_error_sum": stats.CRCErrorSum, "core_mib_rxpfcpkts": stats.CoreMIBRxPFCPkts, "rxdma_icrc_err_cnt_queue_0": stats.RXDMAICRCErrQueue0}
+			}
+			p.CounterDelta = delta(p.Counters, c.previous[key])
+			c.previous[key] = copyCounters(p.Counters)
+		}(i, p, key)
+	}
+	wg.Wait()
+	out.Time = time.Now()
 	return out, nil
 }
 

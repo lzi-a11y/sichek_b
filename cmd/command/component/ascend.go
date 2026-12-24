@@ -3,6 +3,7 @@ package component
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/scitix/sichek/components/ascend"
 	"github.com/scitix/sichek/components/common"
@@ -12,13 +13,13 @@ import (
 )
 
 func NewAscendCmd() *cobra.Command {
-	return newAscendCmd("ascend", "Perform Ascend NPU HealthCheck", ascend.NewComponent)
+	return newAscendCmd("ascend", "Perform Ascend NPU HealthCheck", consts.CmdTimeout, ascend.NewComponent)
 }
-func newAscendCmd(use, short string, factory func(string, string, []string) (common.Component, error)) *cobra.Command {
+func newAscendCmd(use, short string, timeout time.Duration, factory func(string, string, []string) (common.Component, error)) *cobra.Command {
 	var cfgFile, specFile, ignored string
 	var verbose bool
 	cmd := &cobra.Command{Use: use, Short: short, Run: func(_ *cobra.Command, _ []string) {
-		ctx, cancel := context.WithTimeout(context.Background(), consts.CmdTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		if !verbose {
 			logrus.SetLevel(logrus.ErrorLevel)
@@ -33,7 +34,7 @@ func newAscendCmd(use, short string, factory func(string, string, []string) (com
 			logrus.Error(err)
 			return
 		}
-		res, err := RunComponentCheck(ctx, comp, consts.CmdTimeout)
+		res, err := RunComponentCheck(ctx, comp, timeout)
 		if err == nil {
 			PrintCheckResults(true, res)
 		}

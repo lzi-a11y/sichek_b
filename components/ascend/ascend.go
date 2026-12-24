@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scitix/sichek/components/ascend/checker"
@@ -38,6 +39,9 @@ type component struct {
 	cacheInfo   []common.Info
 	currIndex   int
 	service     *common.CommonService
+	// started is set once Start() has been called. HealthCheck called before
+	// that is a one-shot CLI run and samples counters twice to observe deltas.
+	started atomic.Bool
 }
 
 var (
@@ -110,6 +114,13 @@ func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
 		c.storeResult(result, info)
 		return result, nil
 	}
+	if !c.started.Load() && c.cfg.Ascend.OneShotDeltaWindow.Duration > 0 {
+		if waitDuration(ctx, c.cfg.Ascend.OneShotDeltaWindow.Duration) {
+			if resampled, resErr := c.collector.Resample(ctx); resErr == nil {
+				info = resampled
+			}
+		}
+	}
 	if c.cfg.Ascend.EnableMetrics {
 		c.metrics.Export(info)
 	}
@@ -157,7 +168,23 @@ func (c *component) LastInfo() (common.Info, error) {
 	}
 	return c.cacheInfo[i], nil
 }
-func (c *component) Start() <-chan *common.Result { return c.service.Start() }
+func (c *component) Start() <-chan *common.Result {
+	c.started.Store(true)
+	return c.service.Start()
+}
+
+// waitDuration waits for d or until ctx is done. It returns true when the full
+// duration elapsed and false when the context was cancelled first.
+func waitDuration(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 func (c *component) Stop() error {
 	c.cancel()
 	if c.dcmi != nil {

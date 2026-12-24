@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/scitix/sichek/components/ascend/checker"
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"
+	"github.com/scitix/sichek/pkg/ascend/dcmi"
 	"github.com/stretchr/testify/require"
 )
 
@@ -70,4 +73,100 @@ func TestFormatSummaryListsFieldErrors(t *testing.T) {
 	text := formatSummary(snap, result)
 	require.Contains(t, text, "Device 3: health read failed: health failed with DCMI code -1")
 	require.Contains(t, text, "firmware_version read failed: imu unavailable")
+}
+
+type switchingECCDCMI struct {
+	*dcmi.Mock
+	mu    sync.Mutex
+	calls int
+}
+
+func (d *switchingECCDCMI) ECC(id int) (dcmi.ECCInfo, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls++
+	if d.calls == 1 {
+		return dcmi.ECCInfo{Enabled: true}, nil
+	}
+	return dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 1}, nil
+}
+func (d *switchingECCDCMI) eccCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+func newTestComponent(t *testing.T, d dcmi.Interface, window time.Duration) *component {
+	t.Helper()
+	cfg := &config.AscendUserConfig{Ascend: config.DefaultConfig()}
+	cfg.Ascend.EnableMetrics = false
+	cfg.Ascend.OneShotDeltaWindow = common.Duration{Duration: window}
+	spec := config.DefaultSpec()
+	return &component{
+		ctx: context.Background(), cancel: func() {},
+		cfg:         cfg,
+		collector:   collector.New(d, nil, spec),
+		checkers:    checker.NewCheckers(spec),
+		cacheBuffer: make([]*common.Result, 2),
+		cacheInfo:   make([]common.Info, 2),
+	}
+}
+
+func findChecker(r *common.Result, name string) *common.CheckerResult {
+	for _, c := range r.Checkers {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestOneShotHealthCheckSamplesTwiceAndFlagsECCDelta(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 30*time.Millisecond)
+	start := time.Now()
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(start), 30*time.Millisecond)
+	require.Equal(t, 2, d.eccCalls())
+	ecc := findChecker(res, "hbm_ecc")
+	require.NotNil(t, ecc)
+	require.Equal(t, consts.StatusAbnormal, ecc.Status)
+	require.Equal(t, consts.LevelCritical, ecc.Level)
+}
+
+func TestOneShotHealthCheckDisabledWindowUsesBaseline(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 0)
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, d.eccCalls())
+	ecc := findChecker(res, "hbm_ecc")
+	require.NotNil(t, ecc)
+	require.Equal(t, consts.StatusNormal, ecc.Status)
+}
+
+func TestDaemonHealthCheckDoesNotResample(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 10*time.Second)
+	comp.started.Store(true)
+	start := time.Now()
+	res, err := comp.HealthCheck(context.Background())
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, 1, d.eccCalls())
+	require.Equal(t, consts.StatusNormal, findChecker(res, "hbm_ecc").Status)
+}
+
+func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	res, err := comp.HealthCheck(ctx)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, 1, d.eccCalls())
+	require.Equal(t, consts.StatusNormal, findChecker(res, "hbm_ecc").Status)
 }

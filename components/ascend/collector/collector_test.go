@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/scitix/sichek/components/ascend/config"
@@ -168,4 +169,119 @@ func TestZeroDevicesEndToEndReportsCollectionFailedNotPass(t *testing.T) {
 	require.False(t, got.Collection["inventory"].Success)
 	require.False(t, got.DeviceLostEvidence)
 	require.Contains(t, got.Collection["inventory"].Error, "0 of 8")
+}
+
+type countingDCMI struct {
+	*dcmi.Mock
+	mu            sync.Mutex
+	listCalls     int
+	healthCalls   int
+	hbmCalls      int
+	versionsCalls int
+	eccCalls      int
+}
+
+func (d *countingDCMI) DeviceList() ([]int, error) {
+	d.mu.Lock()
+	d.listCalls++
+	d.mu.Unlock()
+	return d.Mock.DeviceList()
+}
+func (d *countingDCMI) Health(id int) (uint32, error) {
+	d.mu.Lock()
+	d.healthCalls++
+	d.mu.Unlock()
+	return d.Mock.Health(id)
+}
+func (d *countingDCMI) HBM(id int) (dcmi.HBMInfo, error) {
+	d.mu.Lock()
+	d.hbmCalls++
+	d.mu.Unlock()
+	return d.Mock.HBM(id)
+}
+func (d *countingDCMI) Versions() (dcmi.Versions, error) {
+	d.mu.Lock()
+	d.versionsCalls++
+	d.mu.Unlock()
+	return d.Mock.Versions()
+}
+func (d *countingDCMI) ECC(id int) (dcmi.ECCInfo, error) {
+	d.mu.Lock()
+	d.eccCalls++
+	d.mu.Unlock()
+	return d.Mock.ECC(id)
+}
+func (d *countingDCMI) calls() (list, health, hbm, versions, ecc int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.listCalls, d.healthCalls, d.hbmCalls, d.versionsCalls, d.eccCalls
+}
+
+func TestResampleOnlyReadsECCAndComputesDelta(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 0}}}
+	d := &countingDCMI{Mock: mock}
+	c := New(d, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, first.ECCDelta[0].Baseline)
+
+	mock.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 2}
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	list, health, hbm, versions, ecc := d.calls()
+	require.Equal(t, 1, list)
+	require.Equal(t, 1, health)
+	require.Equal(t, 1, hbm)
+	require.Equal(t, 1, versions)
+	require.Equal(t, 2, ecc)
+	require.False(t, second.ECCDelta[0].Baseline)
+	require.EqualValues(t, 2, second.ECCDelta[0].TotalDoubleBitDelta)
+	require.Len(t, second.Devices, 1)
+	require.NotNil(t, second.Devices[0].ECC)
+	require.False(t, second.Time.Before(first.Time))
+}
+
+func TestResampleKeepsPreviousECCDeltaWhenECCReadFails(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 3}}}
+	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, first.ECCDelta, 1)
+
+	mock.Errors = map[string]error{"ecc:0": errors.New("ecc unavailable")}
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Len(t, second.ECCDelta, 1)
+	require.Equal(t, first.ECCDelta[0], second.ECCDelta[0])
+}
+
+func TestResampleCancelledContextReturnsFirstSnapshot(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true}}}
+	d := &countingDCMI{Mock: mock}
+	c := New(d, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	mock.ECCByID[0] = dcmi.ECCInfo{Enabled: true, TotalDoubleBit: 1}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	second, err := c.Resample(ctx)
+	require.NoError(t, err)
+	_, _, _, _, ecc := d.calls()
+	require.Equal(t, 1, ecc)
+	require.Equal(t, first.ECCDelta, second.ECCDelta)
+}
+
+func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
+	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}
+	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
+	_, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	c.mu.Lock()
+	c.inFlight = true
+	c.mu.Unlock()
+	got, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.Stale)
+	require.Equal(t, 1, got.StaleRounds)
 }
