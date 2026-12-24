@@ -1,6 +1,9 @@
 package dcmi
 
+import "fmt"
+
 type Mock struct {
+	Errors          map[string]error
 	IDs             []int
 	HealthByID      map[int]uint32
 	ErrorsByID      map[int][]uint64
@@ -10,19 +13,29 @@ type Mock struct {
 	ECCByID         map[int]ECCInfo
 }
 
-func (m *Mock) Init() error                   { return nil }
-func (m *Mock) Close()                        {}
-func (m *Mock) DeviceList() ([]int, error)    { return append([]int(nil), m.IDs...), nil }
-func (m *Mock) Health(id int) (uint32, error) { return m.HealthByID[id], nil }
-func (m *Mock) ErrorCodes(id int) ([]uint64, error) {
-	return append([]uint64(nil), m.ErrorsByID[id]...), nil
+func (m *Mock) Init() error                { return nil }
+func (m *Mock) Close()                     {}
+func (m *Mock) DeviceList() ([]int, error) { return append([]int(nil), m.IDs...), nil }
+func (m *Mock) Health(id int) (uint32, error) {
+	return m.HealthByID[id], m.Errors[fmt.Sprintf("health:%d", id)]
 }
-func (m *Mock) ErrorInfo(int, uint64) (string, error)            { return "", nil }
-func (m *Mock) Temperature(id int) (int, error)                  { return m.TemperatureByID[id], nil }
-func (m *Mock) Power(id int) (float32, error)                    { return m.PowerByID[id], nil }
-func (m *Mock) Voltage(int) (float32, error)                     { return 0, nil }
-func (m *Mock) HBM(id int) (HBMInfo, error)                      { return m.HBMByID[id], nil }
-func (m *Mock) ECC(id int) (ECCInfo, error)                      { return m.ECCByID[id], nil }
+func (m *Mock) ErrorCodes(id int) ([]uint64, error) {
+	return append([]uint64(nil), m.ErrorsByID[id]...), m.Errors[fmt.Sprintf("error_codes:%d", id)]
+}
+func (m *Mock) ErrorInfo(int, uint64) (string, error) { return "", nil }
+func (m *Mock) Temperature(id int) (int, error) {
+	return m.TemperatureByID[id], m.Errors[fmt.Sprintf("temperature:%d", id)]
+}
+func (m *Mock) Power(id int) (float32, error) {
+	return m.PowerByID[id], m.Errors[fmt.Sprintf("power:%d", id)]
+}
+func (m *Mock) Voltage(int) (float32, error) { return 0, nil }
+func (m *Mock) HBM(id int) (HBMInfo, error) {
+	return m.HBMByID[id], m.Errors[fmt.Sprintf("hbm:%d", id)]
+}
+func (m *Mock) ECC(id int) (ECCInfo, error) {
+	return m.ECCByID[id], m.Errors[fmt.Sprintf("ecc:%d", id)]
+}
 func (m *Mock) MultiUtil(int) (UtilizationInfo, error)           { return UtilizationInfo{}, nil }
 func (m *Mock) BootStatus(int) (uint32, error)                   { return 16, nil }
 func (m *Mock) PortList(int) ([]PortInfo, error)                 { return nil, nil }
