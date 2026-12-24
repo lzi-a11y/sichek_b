@@ -82,3 +82,19 @@ Ascend 输出的逐卡健康结果与现场 DCMI/npu-smi 健康状态一致。UB
 - 节点没有 `/etc/kubernetes/kubelet.conf`，K8s annotation 未验证。
 - 没有做长时间 soak，只观察了两轮。
 - 复验时 Task 5（指标）的规格审查仍在进行；若之后有改动，需要再复验一次。
+
+---
+
+# 最终复验（2026-12-24，commit `7d32759`）
+
+`9febcb0` 之后又有三处行为改动：`a05b865`（spec 版本体校验与告警去重）、`dc32ab0`（`speed` 采集源改为全失败才失败、`Update()` 补 `ApplyDefaults`）、`7d32759`（`formatSummary` 把未知速率计为不 OK、测试重复运行安全）。在 `7d32759` 上重新交叉编译并复跑，节点同上一节。
+
+构建：arm64，md5 `8521364a8c8e86a9cf8271a210dc872a`（上一轮 `da554555709845a7bbdffd2e45401d36`）。
+
+- one-shot `ascend`：PASS，rc=0，10 s，8/8 卡 8 个 checker 全 PASS。
+- one-shot `ubnet`（内置默认 spec 与显式 spec 各跑一次）：PASS，rc=0，20 / 21 s，136/136 口 UP、136/136 ≥400 Gbps、hrn5 8/8 ACTIVE。
+- 隔离 daemon（`systemd-run --setenv=SICHEK_CONFIG_DIR=/tmp/sichek-test2/cfg`，`-p 19191`）：两轮无 warning / error / panic。
+  - 指标族与序列数与上一节一致：ascend 18 族、ubnet 9 族；`port_counter` 7072、`nic_counter` 1368、`speed`/`lane` 136 且第二轮仍在（缓存生效）；`collection_success` ascend 5 源 + ubnet 6 源全为 1。
+  - 这次节点上有负载在跑，`utilization` 读到了真实值（device 0：aic 87 / aiv 86 / aicore 100 / npu 100），功耗约 780 W、HBM 用量约 83 GB —— 上一轮空闲时四项都是 0，说明不是恒 0 的占位值。
+  - 生产配置 md5 与目录清单启动前后一致（`df9a78b3…`，3 个文件）。
+- 测试单元已停，`sichek-ascend` 仍在 19091 上运行。
