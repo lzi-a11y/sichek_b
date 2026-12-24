@@ -171,12 +171,17 @@ func (d *Dynamic) DriverHealth() (uint32, error) {
 }
 func (d *Dynamic) ComponentVersion(id, typ int) (string, error) {
 	v, rc := cComponentVersion(id, typ)
-	return strings.TrimSpace(strings.TrimRight(v, "\x00")), wrap("component_version", rc)
+	return trimVersionBuffer(v), wrap("component_version", rc)
+}
+func trimVersionBuffer(v string) string {
+	return strings.TrimSpace(strings.TrimRight(v, "\x00"))
 }
 func (d *Dynamic) Versions() (Versions, error) {
 	v, rc1, rc2 := cVersions()
 	if err := wrap("dcmi_version", rc1); err != nil {
 		return Versions{}, err
 	}
-	return v, wrap("driver_version", rc2)
+	// The C calls fill a fixed-size buffer that is zero-initialised on the Go
+	// side, so the returned strings carry trailing NULs unless trimmed here.
+	return Versions{DCMI: trimVersionBuffer(v.DCMI), Driver: trimVersionBuffer(v.Driver)}, wrap("driver_version", rc2)
 }

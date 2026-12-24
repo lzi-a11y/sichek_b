@@ -56,6 +56,28 @@ int dcmiv2_get_device_multi_utilization_rate(int dev, struct dcmi_multi_utilizat
     return 0;
 }
 
+int dcmiv2_get_dcmi_version(char *buf, unsigned int n) {
+    /* Like the vendor library, write a short NUL-terminated string and leave
+     * the rest of the caller's buffer untouched (the Go side zeros it). */
+    if (n < 12) { return -1; }
+    strcpy(buf, "25.0.rc1.5");
+    return 0;
+}
+
+int dcmiv2_get_driver_version(char *buf, unsigned int n) {
+    if (n < 12) { return -1; }
+    strcpy(buf, "25.1.rc3.2");
+    return 0;
+}
+
+int dcmiv2_get_device_component_static_version(int dev, int typ, unsigned char *buf, unsigned int n) {
+    (void)dev;
+    (void)typ;
+    if (n < 12) { return -1; }
+    strcpy((char *)buf, "9.2.0.105.200");
+    return 0;
+}
+
 int dcmiv2_get_port_pkt_stats_info(int dev, struct dcmi_ub_port_info *p, struct dcmi_port_pkt_stats_info *s) {
     (void)dev;
     (void)p;
@@ -150,6 +172,20 @@ func TestCgoBindingAgainstStubLibrary(t *testing.T) {
 	require.Equal(t, uint64(1039), stats.CRCErrorSum)
 	require.Equal(t, uint64(1042), stats.CoreMIBRxPFCPkts)
 	require.Equal(t, uint64(1048), stats.RXDMAICRCErrQueue0)
+
+	// Version strings come back from a fixed-size C buffer; the binding must
+	// strip the trailing NULs or every version comparison fails downstream.
+	versions, err := d.Versions()
+	require.NoError(t, err)
+	require.Equal(t, "25.0.rc1.5", versions.DCMI)
+	require.Equal(t, "25.1.rc3.2", versions.Driver)
+	require.NotContains(t, versions.DCMI, "\x00")
+	require.NotContains(t, versions.Driver, "\x00")
+
+	component, err := d.ComponentVersion(3, ComponentTypeIMU)
+	require.NoError(t, err)
+	require.Equal(t, "9.2.0.105.200", component)
+	require.NotContains(t, component, "\x00")
 }
 
 func TestClosedHandleReturnsUnsupportedInsteadOfCrashing(t *testing.T) {

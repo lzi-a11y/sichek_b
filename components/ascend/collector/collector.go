@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -123,12 +124,14 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	if v, err := c.dcmi.Versions(); err != nil {
 		out.VersionErrors = append(out.VersionErrors, FieldError{"driver_version", err.Error()})
 	} else {
-		out.DCMIVersion = v.DCMI
-		out.DriverVersion = v.Driver
+		// Belt-and-braces trim: the binding trims already, but a NUL-padded
+		// version string must never reach the software version checker.
+		out.DCMIVersion = trimVersion(v.DCMI)
+		out.DriverVersion = trimVersion(v.Driver)
 	}
 	if fw, err := c.dcmi.ComponentVersion(0, dcmi.ComponentTypeIMU); err != nil {
 		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", err.Error()})
-	} else if fw == "" {
+	} else if fw = trimVersion(fw); fw == "" {
 		out.VersionErrors = append(out.VersionErrors, FieldError{"firmware_version", "empty IMU firmware version"})
 	} else {
 		out.Firmware = &fw
@@ -175,6 +178,10 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	markCollection(out.Collection, "telemetry", len(out.Devices), telemetryErrors, now)
 	return out, nil
+}
+
+func trimVersion(v string) string {
+	return strings.TrimSpace(strings.TrimRight(v, "\x00"))
 }
 
 // markCollection records the aggregate state of one DCMI call group. A group

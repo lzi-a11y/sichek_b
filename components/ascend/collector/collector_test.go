@@ -285,3 +285,19 @@ func TestResampleWhenInFlightReturnsStaleSnapshot(t *testing.T) {
 	require.True(t, got.Stale)
 	require.Equal(t, 1, got.StaleRounds)
 }
+
+type paddedVersionDCMI struct{ *dcmi.Mock }
+
+func (p paddedVersionDCMI) Versions() (dcmi.Versions, error) {
+	return dcmi.Versions{DCMI: "25.0.rc1.5\x00\x00", Driver: "25.1.rc3.2\x00\x00"}, nil
+}
+
+func TestCollectorTrimsVersionStrings(t *testing.T) {
+	m := paddedVersionDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ComponentVersionsByID: map[int]string{0: "9.2.0.105.200\x00"}}}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 1}).Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, "25.0.rc1.5", got.DCMIVersion)
+	require.Equal(t, "25.1.rc3.2", got.DriverVersion)
+	require.NotNil(t, got.Firmware)
+	require.Equal(t, "9.2.0.105.200", *got.Firmware)
+}
