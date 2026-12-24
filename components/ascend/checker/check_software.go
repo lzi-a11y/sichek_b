@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
@@ -27,7 +28,29 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-type softwareChecker struct{ spec *config.AscendSpec }
+type softwareChecker struct {
+	spec   *config.AscendSpec
+	warnMu sync.Mutex
+	// warned remembers, per version kind, the last malformed spec value that
+	// was logged so a persistent typo in the spec does not log on every tick.
+	warned map[string]string
+}
+
+// warnSpecOnce logs a malformed spec value at Warn level at most once per
+// distinct value per kind. A changed value logs again.
+func (c *softwareChecker) warnSpecOnce(kind, specVal, reason string) {
+	c.warnMu.Lock()
+	defer c.warnMu.Unlock()
+	if c.warned == nil {
+		c.warned = map[string]string{}
+	}
+	if c.warned[kind] == specVal {
+		return
+	}
+	c.warned[kind] = specVal
+	logrus.WithFields(logrus.Fields{"component": "ascend", "checker": "software"}).
+		Warnf("%s spec value %q is not comparable: %s", kind, specVal, reason)
+}
 
 func (c *softwareChecker) Name() string { return "software" }
 
@@ -38,11 +61,18 @@ func (c *softwareChecker) Name() string { return "software" }
 func parseVersionSpec(spec string) (string, error) {
 	spec = strings.TrimSpace(spec)
 	version := strings.TrimPrefix(spec, ">=")
+	version = strings.TrimSpace(version)
 	if version != "" && strings.ContainsAny(version[:1], "<>=!*~") {
 		return "", fmt.Errorf("unsupported version operator in spec %q", spec)
 	}
-	if strings.TrimSpace(version) == "" {
+	if version == "" {
 		return "", fmt.Errorf("empty version spec %q", spec)
+	}
+	// The body itself must be a well-formed version. A malformed body such as
+	// "25..1" or "25.1.rc3.2-20250101" is a spec configuration error and must
+	// not be reported as a node issue.
+	if _, err := parseAscendVersion(version); err != nil {
+		return "", fmt.Errorf("malformed version in spec %q: %w", spec, err)
 	}
 	return version, nil
 }
@@ -91,7 +121,7 @@ func (c *softwareChecker) Check(_ context.Context, data any) (*common.CheckerRes
 		}
 		wantVersion, err := parseVersionSpec(want)
 		if err != nil {
-			logrus.WithField("component", "ascend").Warnf("software checker: %s spec value %q is not comparable: %v", kind, want, err)
+			c.warnSpecOnce(kind, want, err.Error())
 			details = append(details, fmt.Sprintf("%s spec value %q is not comparable: %v", kind, want, err))
 			return
 		}

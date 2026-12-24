@@ -1,8 +1,10 @@
 package checker
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/scitix/sichek/components/ascend/collector"
@@ -10,6 +12,7 @@ import (
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -297,6 +300,67 @@ func TestSoftwareCheckerSpecOperatorErrorDoesNotWarnNode(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "", got.Spec)
 	})
+}
+
+func TestSoftwareCheckerMalformedSpecBodyDoesNotWarnNode(t *testing.T) {
+	fw := "9.2.0.105.200"
+	for _, specVal := range []string{
+		">=25.1.rc3.2.B031",
+		">=25.1.rc3.2-20250101",
+		">=25..1",
+		">=.1",
+		">=25.1.rc3,2",
+	} {
+		t.Run(specVal, func(t *testing.T) {
+			got, err := (&softwareChecker{spec: &config.AscendSpec{DriverVersion: specVal, FirmwareVersion: ">=9.2.0.105.200"}}).Check(context.Background(), &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw})
+			require.NoError(t, err)
+			require.Equal(t, consts.StatusNormal, got.Status, "a malformed spec body is a config error, not a node issue")
+			require.Equal(t, consts.LevelInfo, got.Level)
+			require.Equal(t, specVal+",>=9.2.0.105.200", got.Spec)
+			require.Equal(t, "25.1.rc3.2,"+fw, got.Curr)
+			require.Contains(t, got.Detail, "not comparable")
+		})
+	}
+	for _, specVal := range []string{">= 25.1.rc3.2", "25.1.rc3.2"} {
+		t.Run("valid_"+specVal, func(t *testing.T) {
+			got, err := (&softwareChecker{spec: &config.AscendSpec{DriverVersion: specVal, FirmwareVersion: ">=9.2.0.105.200"}}).Check(context.Background(), &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw})
+			require.NoError(t, err)
+			require.Equal(t, consts.StatusNormal, got.Status)
+			require.Equal(t, consts.LevelInfo, got.Level)
+			require.Empty(t, got.Detail)
+		})
+	}
+	t.Run("valid bare spec still catches a lower driver", func(t *testing.T) {
+		got, err := (&softwareChecker{spec: &config.AscendSpec{DriverVersion: "25.1.rc4.1", FirmwareVersion: ">=9.2.0.105.200"}}).Check(context.Background(), &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw})
+		require.NoError(t, err)
+		require.Equal(t, consts.StatusAbnormal, got.Status)
+		require.Equal(t, consts.LevelWarning, got.Level)
+	})
+}
+
+func TestSoftwareCheckerWarnsOncePerDistinctMalformedSpec(t *testing.T) {
+	fw := "9.2.0.105.200"
+	c := &softwareChecker{spec: &config.AscendSpec{DriverVersion: ">=25..1", FirmwareVersion: ">=9.2.0.105.200"}}
+	snap := &collector.Snapshot{DriverVersion: "25.1.rc3.2", Firmware: &fw}
+
+	var buf bytes.Buffer
+	oldOut := logrus.StandardLogger().Out
+	logrus.SetOutput(&buf)
+	defer logrus.SetOutput(oldOut)
+
+	for i := 0; i < 3; i++ {
+		got, err := c.Check(context.Background(), snap)
+		require.NoError(t, err)
+		require.Equal(t, consts.StatusNormal, got.Status)
+		require.Contains(t, got.Detail, "not comparable", "Detail must stay on every result")
+	}
+	require.Equal(t, 1, strings.Count(buf.String(), "is not comparable"), "warn at most once per distinct spec value")
+
+	// A different malformed value warns again.
+	c.spec = &config.AscendSpec{DriverVersion: ">=25..2", FirmwareVersion: ">=9.2.0.105.200"}
+	_, err := c.Check(context.Background(), snap)
+	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(buf.String(), "is not comparable"))
 }
 
 func TestSoftwareCheckerLowDriverAgainstSpec(t *testing.T) {
