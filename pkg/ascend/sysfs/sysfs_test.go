@@ -1,0 +1,30 @@
+package sysfs
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestReaderCollectsHRN5AndNetdev(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "class/infiniband/hrn5_0/ports/1")
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "gid_attrs/ndevs"), 0o755))
+	for name, value := range map[string]string{"state": "4: ACTIVE\n", "phys_state": "5: LinkUp\n", "rate": "400 Gb/sec (8X HDR)\n", "link_layer": "Ethernet\n"} {
+		require.NoError(t, os.WriteFile(filepath.Join(base, name), []byte(value), 0o644))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(base, "gid_attrs/ndevs/0"), []byte("ens0f0\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(base)), "node_guid"), []byte("0x1\n"), 0o644))
+	got, err := NewReader(root).Ports()
+	require.NoError(t, err)
+	require.Equal(t, []Port{{Name: "hrn5_0", State: "4: ACTIVE", PhysState: "5: LinkUp", Rate: "400 Gb/sec (8X HDR)", LinkLayer: "Ethernet", Netdev: "ens0f0", NodeGUID: "0x1"}}, got)
+}
+
+func TestReaderDavinciCount(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "class/devdrv-class/davinci0"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "class/devdrv-class/davinci1"), 0o755))
+	require.Equal(t, 2, NewReader(root).DavinciCount())
+}
