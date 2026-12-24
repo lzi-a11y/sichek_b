@@ -22,16 +22,19 @@ import (
 
 type PortKey struct{ Device, UDie, Port int }
 type PortSnapshot struct {
-	Key              PortKey           `json:"key"`
-	Mode             int               `json:"mode"`
-	LinkStatus       string            `json:"link_status,omitempty"`
-	SpeedAbilityGbps int               `json:"speed_ability_gbps,omitempty"`
-	SpeedGbps        int               `json:"speed_gbps,omitempty"`
-	CapWidth         int               `json:"cap_width,omitempty"`
-	Width            int               `json:"width,omitempty"`
-	SpeedStatus      string            `json:"speed_status,omitempty"`
-	Counters         map[string]uint64 `json:"counters,omitempty"`
-	CounterDelta     map[string]uint64 `json:"counter_delta,omitempty"`
+	Key              PortKey `json:"key"`
+	Mode             int     `json:"mode"`
+	LinkStatus       string  `json:"link_status,omitempty"`
+	SpeedAbilityGbps int     `json:"speed_ability_gbps,omitempty"`
+	SpeedGbps        int     `json:"speed_gbps,omitempty"`
+	CapWidth         int     `json:"cap_width,omitempty"`
+	Width            int     `json:"width,omitempty"`
+	SpeedStatus      string  `json:"speed_status,omitempty"`
+	// SpeedCached is true when the speed fields were carried forward from the
+	// last successful slow sweep rather than read in this round.
+	SpeedCached  bool              `json:"speed_cached,omitempty"`
+	Counters     map[string]uint64 `json:"counters,omitempty"`
+	CounterDelta map[string]uint64 `json:"counter_delta,omitempty"`
 }
 type HostPortSnapshot struct {
 	Name, State, PhysState, Rate, LinkLayer, Netdev string `json:",omitempty"`

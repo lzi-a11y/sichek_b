@@ -489,3 +489,30 @@ func TestUpdateFillsMissingConfigSectionAndKeepsCheckers(t *testing.T) {
 		require.NotEqual(t, "ub_pfc", chk.Name())
 	}
 }
+
+func TestNewComponentFailureReturnsUntypedNilOnEveryCall(t *testing.T) {
+	// Package-level singleton: start from a clean slate and restore nothing
+	// afterwards (this component's singleton is only used by NewComponent).
+	componentInstance, componentOnce, componentErr = nil, sync.Once{}, nil
+	t.Cleanup(func() { componentInstance, componentOnce, componentErr = nil, sync.Once{}, nil })
+
+	badSpec := filepath.Join(t.TempDir(), "bad.yaml")
+	require.NoError(t, os.WriteFile(badSpec, []byte("bad: [\n"), 0o644))
+	cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("ubnet:\n  enable_metrics: false\n"), 0o644))
+
+	comp1, err1 := NewComponent(cfgPath, badSpec, nil)
+	require.Error(t, err1)
+	require.Nil(t, comp1)
+
+	// The second call skips componentOnce.Do; it must not return a typed-nil
+	// component with a nil error (the daemon's `component == nil` check
+	// misses a typed nil and Start() would dereference it).
+	comp2, err2 := NewComponent(cfgPath, badSpec, nil)
+	require.Error(t, err2)
+	require.Nil(t, comp2)
+	if comp2 != nil {
+		_, isTypedNil := comp2.(interface{ Name() string })
+		require.False(t, isTypedNil, "returned a non-nil interface")
+	}
+}

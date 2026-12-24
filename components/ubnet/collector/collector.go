@@ -54,8 +54,12 @@ type Collector struct {
 	staleRounds int
 	previous    map[PortKey]map[string]uint64
 	previousNic map[string]map[string]uint64
-	round       int
-	slowEvery   int
+	// speedCache is the last successful slow-sweep sample per port. Non-slow
+	// rounds and failed slow sweeps are back-filled from it (spec §5.3 "慢路径
+	// 结果缓存到下一次慢路径执行；慢路径失败不清空上一份有效值"). Guarded by mu.
+	speedCache map[PortKey]hccn.SpeedInfo
+	round      int
+	slowEvery  int
 }
 
 // New builds a collector. slowEvery is the cadence of the slow speed sweep:
@@ -68,7 +72,7 @@ func New(d dcmi.Interface, h hccn.Runner, s Sysfs, stats StatsReader, spec *conf
 	if slowEvery < 1 {
 		slowEvery = 1
 	}
-	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, previousNic: map[string]map[string]uint64{}, slowEvery: slowEvery, round: slowEvery - 1}
+	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, previousNic: map[string]map[string]uint64{}, speedCache: map[PortKey]hccn.SpeedInfo{}, slowEvery: slowEvery, round: slowEvery - 1}
 }
 func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
@@ -231,6 +235,9 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 						snap.CapWidth = speed.CapWidth
 						snap.Width = speed.Width
 						snap.SpeedStatus = speed.Status
+						c.mu.Lock()
+						c.speedCache[snap.Key] = speed
+						c.mu.Unlock()
 					}
 				}
 				snaps = append(snaps, snap)
@@ -243,6 +250,7 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	for _, snaps := range devicePorts {
 		out.Ports = append(out.Ports, snaps...)
 	}
+	c.backfillSpeed(out)
 	out.Collection["ports"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.PortListOK }), "port enumeration failed")
 	out.Collection["link"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.DevInfoOK }), "dev_info read failed")
 	// All-or-nothing like ports/link: one port whose stats read failed keeps
@@ -263,6 +271,41 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		}
 	}
 	return out, nil
+}
+
+// backfillSpeed copies the last successful slow-sweep sample onto every port
+// of this round that has no fresh speed (a non-slow round, or a slow round in
+// which that port's hccn.Speed call failed), and drops cache entries for ports
+// that are no longer present so a reused key never shows a stale value.
+func (c *Collector) backfillSpeed(out *Snapshot) {
+	present := make(map[PortKey]bool, len(out.Ports))
+	for _, p := range out.Ports {
+		present[p.Key] = true
+	}
+	c.mu.Lock()
+	for key := range c.speedCache {
+		if !present[key] {
+			delete(c.speedCache, key)
+		}
+	}
+	c.mu.Unlock()
+	for i := range out.Ports {
+		p := &out.Ports[i]
+		if p.SpeedGbps > 0 || p.CapWidth > 0 || p.Width > 0 || p.SpeedStatus != "" {
+			continue
+		}
+		c.mu.Lock()
+		cached, ok := c.speedCache[p.Key]
+		c.mu.Unlock()
+		if !ok {
+			continue
+		}
+		p.SpeedGbps = cached.SpeedGbps
+		p.CapWidth = cached.CapWidth
+		p.Width = cached.Width
+		p.SpeedStatus = cached.Status
+		p.SpeedCached = true
+	}
 }
 
 // Resample re-reads only the port packet counters and NIC stats of the

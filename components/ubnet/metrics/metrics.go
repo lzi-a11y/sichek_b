@@ -97,10 +97,12 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 		ref.exporter.ResetMetric(ref.name)
 	}
 
-	// Speed and lane width are only filled on slow rounds. Keep the last known
-	// value per port and re-emit it on every round in which the port is still
-	// present; a port that is gone is dropped, and one that never had a
-	// successful sweep gets no invented value.
+	// The collector now back-fills the last swept speed/lane width into every
+	// PortSnapshot, so the snapshot is the source of truth. This cache is a
+	// second line of defence for snapshots that were not produced by the
+	// collector (e.g. an older snapshot replayed by a caller): keep the last
+	// known value per port and re-emit it while the port is present; a port
+	// that is gone is dropped, and one never swept gets no invented value.
 	m.mu.Lock()
 	next := make(map[collector.PortKey]portSpeed, len(s.Ports))
 	for _, p := range s.Ports {

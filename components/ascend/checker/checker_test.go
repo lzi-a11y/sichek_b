@@ -36,7 +36,7 @@ func TestDeviceLostRequiresBothSources(t *testing.T) {
 	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 7, ExpectedCount: 8, DeviceLostEvidence: true})
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
-	require.Equal(t, consts.LevelFatal, got.Level)
+	require.Equal(t, consts.LevelCritical, got.Level, "design §6.1: device_lost is Critical")
 }
 func TestFaultCheckerUsesHighestLevel(t *testing.T) {
 	checker := NewFaultCodeChecker(nil)
@@ -46,12 +46,12 @@ func TestFaultCheckerUsesHighestLevel(t *testing.T) {
 	require.Equal(t, consts.LevelFatal, got.Level)
 }
 
-func TestDeviceLostRequiresBothSourcesIsFatal(t *testing.T) {
+func TestDeviceLostRequiresBothSourcesIsCritical(t *testing.T) {
 	checker := NewDeviceLostChecker(&config.AscendSpec{DeviceCount: 8}, func(*collector.Snapshot) (int, error) { return 0, nil })
 	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 0, ExpectedCount: 8})
 	require.NoError(t, err)
 	require.Equal(t, consts.StatusAbnormal, got.Status)
-	require.Equal(t, consts.LevelFatal, got.Level)
+	require.Equal(t, consts.LevelCritical, got.Level, "design §6.1: device_lost is Critical")
 	require.Equal(t, "NPUDeviceLost", got.ErrorName)
 }
 
@@ -428,9 +428,9 @@ func TestDeviceLostMatrix(t *testing.T) {
 		wantLevel  string
 		wantErr    string
 	}{
-		{"DCMI 7/8 sysfs 7 is a dropped card", 7, sysfsOK(7), consts.StatusAbnormal, consts.LevelFatal, "NPUDeviceLost"},
+		{"DCMI 7/8 sysfs 7 is a dropped card", 7, sysfsOK(7), consts.StatusAbnormal, consts.LevelCritical, "NPUDeviceLost"},
 		{"DCMI 7/8 sysfs 8 is a collection failure", 7, sysfsOK(8), consts.StatusAbnormal, consts.LevelCritical, "NPUCollectionFailed"},
-		{"DCMI 7/8 sysfs unreadable is Critical, not Fatal", 7, sysfsErr, consts.StatusAbnormal, consts.LevelCritical, "NPUCollectionFailed"},
+		{"DCMI 7/8 sysfs unreadable is Critical collection failure", 7, sysfsErr, consts.StatusAbnormal, consts.LevelCritical, "NPUCollectionFailed"},
 		{"DCMI 7/8 sysfs nil counter is Critical", 7, nil, consts.StatusAbnormal, consts.LevelCritical, "NPUCollectionFailed"},
 		{"DCMI 8/8 sysfs 8 is normal", 8, sysfsOK(8), consts.StatusNormal, consts.LevelInfo, "NPUDeviceLost"},
 		{"DCMI 8/8 sysfs unreadable is normal", 8, sysfsErr, consts.StatusNormal, consts.LevelInfo, "NPUDeviceLost"},

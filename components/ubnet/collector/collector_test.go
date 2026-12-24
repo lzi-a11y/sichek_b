@@ -452,8 +452,9 @@ func (p *perNetdevStats) Stats(_ context.Context, netdev string) (map[string]uin
 // speedHCCN is a fake hccn runner whose speed sweep can be made to fail as a
 // whole (err) or on selected ports (portErr, keyed by device/udie/port).
 type speedHCCN struct {
-	err     error
-	portErr map[[3]int]error
+	err      error
+	portErr  map[[3]int]error
+	portInfo map[[3]int]hccn.SpeedInfo
 }
 
 func (f *speedHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
@@ -465,6 +466,9 @@ func (f *speedHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo
 	}
 	if f.err != nil {
 		return hccn.SpeedInfo{}, f.err
+	}
+	if info, ok := f.portInfo[[3]int{id, udie, port}]; ok {
+		return info, nil
 	}
 	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
 }
@@ -613,17 +617,21 @@ func TestSpeedStateCarriedForwardAcrossNonSlowRounds(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, r1.Collection["speed"].Success)
 
-	r2, err := c.Collect(context.Background()) // non-slow round: state carried forward
+	r2, err := c.Collect(context.Background()) // non-slow round: state and speed carried forward
 	require.NoError(t, err)
 	require.True(t, r2.Collection["speed"].Success)
 	require.Equal(t, r1.Collection["speed"], r2.Collection["speed"])
-	require.Equal(t, 0, r2.Ports[0].SpeedGbps, "the snapshot itself is not back-filled, only the source state")
+	require.Equal(t, 400, r2.Ports[0].SpeedGbps, "the last swept speed is back-filled on non-slow rounds")
+	require.Equal(t, 4, r2.Ports[0].Width)
+	require.Equal(t, 4, r2.Ports[0].CapWidth)
+	require.Equal(t, "normal", r2.Ports[0].SpeedStatus)
 
 	runner.err = errors.New("speed sweep failed")
 	r3, err := c.Collect(context.Background()) // slow round, sweep fails
 	require.NoError(t, err)
 	require.False(t, r3.Collection["speed"].Success)
 	require.Equal(t, "speed read failed on 1/1 ports", r3.Collection["speed"].Error)
+	require.Equal(t, 400, r3.Ports[0].SpeedGbps, "a failed sweep keeps the last valid speed (spec §5.3)")
 
 	r4, err := c.Collect(context.Background()) // non-slow round: failure stays until the next sweep
 	require.NoError(t, err)
@@ -677,6 +685,84 @@ func TestSpeedSourceFollowsAllFailRule(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, got.Collection, "speed")
 	})
+}
+
+// Degraded speed must stay visible on every round between slow sweeps: ub_speed
+// only looks at the snapshot, and the annotation would flap if the speed fields
+// were present on the slow round only.
+func TestDegradedSpeedPersistsBetweenSlowSweeps(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}
+	runner := &speedHCCN{portInfo: map[[3]int]hccn.SpeedInfo{
+		{0, 1, 0}: {Device: 0, UDie: 1, Port: 0, SpeedGbps: 200, CapWidth: 4, Width: 4, Status: "normal"},
+	}}
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 3)
+	for round := 1; round <= 3; round++ {
+		got, err := c.Collect(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 200, got.Ports[0].SpeedGbps, "round %d", round)
+		require.Equal(t, "normal", got.Ports[0].SpeedStatus)
+		require.Less(t, got.Ports[0].SpeedGbps, 400, "ub_speed critical on round %d", round)
+	}
+}
+
+func TestSpeedCacheDropsVanishedPortsAndNeverInventsValues(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{
+		0: {{Mode: 0, UDie: 1, Port: 0}, {Mode: 0, UDie: 1, Port: 1}},
+	}}
+	runner := &speedHCCN{portInfo: map[[3]int]hccn.SpeedInfo{
+		{0, 1, 1}: {Device: 0, UDie: 1, Port: 1, SpeedGbps: 200, CapWidth: 4, Width: 2, Status: "normal"},
+	}}
+	// slowEvery 3: rounds 1 and 4 are slow, 2 and 3 are not.
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 3)
+
+	r1, err := c.Collect(context.Background()) // slow: port 0 at 400, port 1 at 200/width 2
+	require.NoError(t, err)
+	require.Len(t, r1.Ports, 2)
+	require.Equal(t, 400, r1.Ports[0].SpeedGbps)
+	require.Equal(t, 200, r1.Ports[1].SpeedGbps)
+	require.Equal(t, 2, r1.Ports[1].Width)
+
+	// Port 1 disappears on a non-slow round; port 0 keeps its cached speed.
+	m.PortsByID[0] = []dcmi.PortInfo{{Mode: 0, UDie: 1, Port: 0}}
+	r2, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, r2.Ports, 1)
+	require.Equal(t, 400, r2.Ports[0].SpeedGbps)
+
+	// Port 1 comes back on a non-slow round: the old sample must be gone, so
+	// it has no speed until the next sweep.
+	m.PortsByID[0] = []dcmi.PortInfo{{Mode: 0, UDie: 1, Port: 0}, {Mode: 0, UDie: 1, Port: 1}}
+	r3, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, r3.Ports, 2)
+	require.Equal(t, 400, r3.Ports[0].SpeedGbps)
+	require.Equal(t, 0, r3.Ports[1].SpeedGbps, "a port that reappeared must not inherit its old sample")
+	require.Equal(t, "", r3.Ports[1].SpeedStatus)
+	require.Equal(t, 0, r3.Ports[1].Width)
+
+	// A port that was never swept has zero values.
+	m2 := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}
+	c2 := New(m2, &speedHCCN{err: errors.New("sweep failed")}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10)
+	never, err := c2.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 0, never.Ports[0].SpeedGbps)
+	require.Equal(t, "", never.Ports[0].SpeedStatus)
+}
+
+func TestResamplePreservesBackfilledSpeed(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 1}}}
+	runner := &speedHCCN{portInfo: map[[3]int]hccn.SpeedInfo{{0, 1, 0}: {Device: 0, UDie: 1, Port: 0, SpeedGbps: 200, CapWidth: 4, Width: 4, Status: "normal"}}}
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 2)
+	_, err := c.Collect(context.Background()) // slow
+	require.NoError(t, err)
+	r2, err := c.Collect(context.Background()) // non-slow, back-filled
+	require.NoError(t, err)
+	require.Equal(t, 200, r2.Ports[0].SpeedGbps)
+	resampled, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 200, resampled.Ports[0].SpeedGbps)
+	require.Equal(t, 4, resampled.Ports[0].Width)
+	require.Equal(t, "normal", resampled.Ports[0].SpeedStatus)
 }
 
 // judgedNICFields mirrors nicErrorFields in components/ubnet/checker (kept in

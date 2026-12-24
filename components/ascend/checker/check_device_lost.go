@@ -56,7 +56,9 @@ func (c *deviceLostChecker) Check(_ context.Context, data any) (*common.CheckerR
 	r := normal(c.Name(), "NPUDeviceLost")
 	if lost {
 		r.Status = consts.StatusAbnormal
-		r.Level = consts.LevelFatal
+		// Critical per design §6.1; the dropped-card fault code 0x40F84E00
+		// stays Fatal (design §13 open question).
+		r.Level = consts.LevelCritical
 		r.Spec = strconv.Itoa(expected)
 		r.Curr = strconv.Itoa(s.DeviceCount)
 		r.Detail = fmt.Sprintf("expected %d devices, found %d", expected, s.DeviceCount)

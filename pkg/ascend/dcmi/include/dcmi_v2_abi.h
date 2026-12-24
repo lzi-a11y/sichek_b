@@ -30,7 +30,6 @@ enum dcmi_boot_status {
 enum dcmi_device_type { DCMI_DEVICE_TYPE_DDR = 0, DCMI_DEVICE_TYPE_SRAM = 1, DCMI_DEVICE_TYPE_HBM = 2, DCMI_DEVICE_TYPE_NPU = 3 };
 /* Vendor enumerator names below are kept verbatim from the node DCMI header;
  * this header is only ever compiled on its own, so they cannot collide. */
-enum dcmi_die_type { NDIE = 0, VDIE = 1, DDIE = 2, INVALID_DIE = 3 };
 enum dcmi_component_type { DCMI_COMPONENT_IMU = 8 };
 enum dcmi_event_type { DCMI_DMS_FAULT_EVENT = 0, DCMI_EVENT_TYPE_MAX = 1 };
 
@@ -126,10 +125,6 @@ SICHEK_PORT_STAT_COUNTERS(SICHEK_PORT_STAT_OFFSET_CHECK)
 _Static_assert(SICHEK_PORT_STAT_COUNTER_COUNT == 52, "dcmi_port_pkt_stats_info counter count");
 _Static_assert(offsetof(struct dcmi_port_pkt_stats_info, reserved) == 8 + 8 * SICHEK_PORT_STAT_COUNTER_COUNT, "reserved offset");
 _Static_assert(sizeof(struct dcmi_port_pkt_stats_info) == 8 + 8 * SICHEK_PORT_STAT_COUNTER_COUNT + 96, "dcmi_port_pkt_stats_info ABI");
-struct dcmi_board_info { uint8_t data[16]; };
-struct dcmi_chip_info_v2 { uint8_t data[132]; };
-struct dcmi_elabel_info { uint8_t data[1280]; };
-struct dcmi_die_id { uint8_t data[20]; };
 struct dcmi_multi_utilization_info {
     uint32_t aic_util;
     uint32_t aiv_util;
@@ -140,7 +135,6 @@ struct dcmi_multi_utilization_info {
 struct dcmi_dms_fault_event { uint8_t data[352]; };
 struct dcmi_event { uint8_t data[360]; };
 
-_Static_assert(NDIE == 0 && VDIE == 1 && DDIE == 2 && INVALID_DIE == 3, "dcmi_die_type enum values");
 _Static_assert(DCMI_DMS_FAULT_EVENT == 0 && DCMI_EVENT_TYPE_MAX == 1, "dcmi_event_type enum values");
 _Static_assert(sizeof(struct dcmi_ecc_info) == 28, "dcmi_ecc_info ABI");
 _Static_assert(offsetof(struct dcmi_ecc_info, enable_flag) == 0, "ecc enable_flag offset");
@@ -153,10 +147,6 @@ _Static_assert(offsetof(struct dcmi_ecc_info, double_bit_isolated_pages_cnt) == 
 _Static_assert(sizeof(struct dcmi_hbm_info) == 32, "dcmi_hbm_info ABI");
 _Static_assert(sizeof(struct dcmi_ub_port_info) == 8, "dcmi_ub_port_info ABI");
 _Static_assert(sizeof(struct dcmi_port_info) == 44, "dcmi_port_info ABI");
-_Static_assert(sizeof(struct dcmi_board_info) == 16, "dcmi_board_info ABI");
-_Static_assert(sizeof(struct dcmi_chip_info_v2) == 132, "dcmi_chip_info_v2 ABI");
-_Static_assert(sizeof(struct dcmi_elabel_info) == 1280, "dcmi_elabel_info ABI");
-_Static_assert(sizeof(struct dcmi_die_id) == 20, "dcmi_die_id ABI");
 _Static_assert(sizeof(struct dcmi_multi_utilization_info) == 48, "dcmi_multi_utilization_info ABI");
 _Static_assert(offsetof(struct dcmi_multi_utilization_info, aic_util) == 0, "util aic offset");
 _Static_assert(offsetof(struct dcmi_multi_utilization_info, aiv_util) == 4, "util aiv offset");

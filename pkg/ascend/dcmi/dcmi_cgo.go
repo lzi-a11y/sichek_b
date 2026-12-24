@@ -24,7 +24,12 @@ package dcmi
 #include <string.h>
 #include "include/dcmi_v2_abi.h"
 
+// One dlopen handle per process shared by every Dynamic in every component
+// (ascend and ubnet each Open once and each Close once), reference counted so
+// closing one component's handle never unloads a library the other is still
+// calling.
 static void *sichek_dcmi_handle;
+static int sichek_dcmi_refs;
 static int (*fn_init)(void);
 static int (*fn_device_list)(int *, int *, int);
 static int (*fn_health)(int, unsigned int *);
@@ -37,11 +42,6 @@ static int (*fn_hbm)(int, struct dcmi_hbm_info *);
 static int (*fn_ecc)(int, enum dcmi_device_type, struct dcmi_ecc_info *);
 static int (*fn_multi_util)(int, struct dcmi_multi_utilization_info *);
 static int (*fn_boot)(int, enum dcmi_boot_status *);
-static int (*fn_board)(int, struct dcmi_board_info *);
-static int (*fn_chip)(int, struct dcmi_chip_info_v2 *);
-static int (*fn_elabel)(int, struct dcmi_elabel_info *);
-static int (*fn_mainboard)(int, unsigned int *);
-static int (*fn_die)(int, enum dcmi_die_type, struct dcmi_die_id *);
 static int (*fn_component_version)(int, enum dcmi_component_type, unsigned char *, unsigned int);
 static int (*fn_port_count)(int, int *);
 static int (*fn_port_list)(int, int, struct dcmi_port_info *);
@@ -54,6 +54,11 @@ static int (*fn_driver_version)(char *, unsigned int);
 #define REQUIRED(fn) ((fn) == NULL ? -8255 : 0)
 
 static int sichek_dcmi_open(const char *path) {
+    if (sichek_dcmi_handle != NULL) {
+        // Same resolved library path for every caller: just take a reference.
+        sichek_dcmi_refs++;
+        return 0;
+    }
     sichek_dcmi_handle = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
     if (sichek_dcmi_handle == NULL) return -1;
     LOAD(fn_init, int (*)(void), "dcmiv2_init");
@@ -68,11 +73,6 @@ static int sichek_dcmi_open(const char *path) {
     LOAD(fn_ecc, int (*)(int, enum dcmi_device_type, struct dcmi_ecc_info *), "dcmiv2_get_device_ecc_info");
     LOAD(fn_multi_util, int (*)(int, struct dcmi_multi_utilization_info *), "dcmiv2_get_device_multi_utilization_rate");
     LOAD(fn_boot, int (*)(int, enum dcmi_boot_status *), "dcmiv2_get_device_boot_status");
-    LOAD(fn_board, int (*)(int, struct dcmi_board_info *), "dcmiv2_get_device_board_info");
-    LOAD(fn_chip, int (*)(int, struct dcmi_chip_info_v2 *), "dcmiv2_get_device_chip_info");
-    LOAD(fn_elabel, int (*)(int, struct dcmi_elabel_info *), "dcmiv2_get_device_elabel_info");
-    LOAD(fn_mainboard, int (*)(int, unsigned int *), "dcmiv2_get_mainboard_id");
-    LOAD(fn_die, int (*)(int, enum dcmi_die_type, struct dcmi_die_id *), "dcmiv2_get_device_die_id");
     LOAD(fn_component_version, int (*)(int, enum dcmi_component_type, unsigned char *, unsigned int), "dcmiv2_get_device_component_static_version");
     LOAD(fn_port_count, int (*)(int, int *), "dcmiv2_get_device_port_count");
     LOAD(fn_port_list, int (*)(int, int, struct dcmi_port_info *), "dcmiv2_get_device_port_list_info");
@@ -80,9 +80,12 @@ static int sichek_dcmi_open(const char *path) {
     LOAD(fn_driver_health, int (*)(unsigned int *), "dcmiv2_get_driver_health");
     LOAD(fn_dcmi_version, int (*)(char *, unsigned int), "dcmiv2_get_dcmi_version");
     LOAD(fn_driver_version, int (*)(char *, unsigned int), "dcmiv2_get_driver_version");
+    sichek_dcmi_refs = 1;
     return 0;
 }
 static void sichek_dcmi_close(void) {
+    if (sichek_dcmi_refs > 0) sichek_dcmi_refs--;
+    if (sichek_dcmi_refs > 0) return;
     if (sichek_dcmi_handle) dlclose(sichek_dcmi_handle);
     sichek_dcmi_handle = NULL;
     fn_init = NULL;
@@ -97,11 +100,6 @@ static void sichek_dcmi_close(void) {
     fn_ecc = NULL;
     fn_multi_util = NULL;
     fn_boot = NULL;
-    fn_board = NULL;
-    fn_chip = NULL;
-    fn_elabel = NULL;
-    fn_mainboard = NULL;
-    fn_die = NULL;
     fn_component_version = NULL;
     fn_port_count = NULL;
     fn_port_list = NULL;
@@ -122,11 +120,6 @@ static int sichek_dcmi_hbm(int id, struct dcmi_hbm_info *v) { return REQUIRED(fn
 static int sichek_dcmi_ecc(int id, int typ, struct dcmi_ecc_info *v) { return REQUIRED(fn_ecc) ? -8255 : fn_ecc(id, (enum dcmi_device_type)typ, v); }
 static int sichek_dcmi_multi_util(int id, struct dcmi_multi_utilization_info *v) { return REQUIRED(fn_multi_util) ? -8255 : fn_multi_util(id, v); }
 static int sichek_dcmi_boot(int id, int *v) { return REQUIRED(fn_boot) ? -8255 : fn_boot(id, (enum dcmi_boot_status *)v); }
-static int sichek_dcmi_board(int id, struct dcmi_board_info *v) { return REQUIRED(fn_board) ? -8255 : fn_board(id, v); }
-static int sichek_dcmi_chip(int id, struct dcmi_chip_info_v2 *v) { return REQUIRED(fn_chip) ? -8255 : fn_chip(id, v); }
-static int sichek_dcmi_elabel(int id, struct dcmi_elabel_info *v) { return REQUIRED(fn_elabel) ? -8255 : fn_elabel(id, v); }
-static int sichek_dcmi_mainboard(int id, unsigned int *v) { return REQUIRED(fn_mainboard) ? -8255 : fn_mainboard(id, v); }
-static int sichek_dcmi_die(int id, int typ, struct dcmi_die_id *v) { return REQUIRED(fn_die) ? -8255 : fn_die(id, (enum dcmi_die_type)typ, v); }
 static int sichek_dcmi_component_version(int id, int typ, unsigned char *v, unsigned int n) { return REQUIRED(fn_component_version) ? -8255 : fn_component_version(id, (enum dcmi_component_type)typ, v, n); }
 static int sichek_dcmi_port_count(int id, int *v) { return REQUIRED(fn_port_count) ? -8255 : fn_port_count(id, v); }
 static int sichek_dcmi_port_list(int id, int n, struct dcmi_port_info *v) { return REQUIRED(fn_port_list) ? -8255 : fn_port_list(id, n, v); }
@@ -202,12 +195,7 @@ func (d *Dynamic) open(path string) error {
 	return nil
 }
 func (d *Dynamic) close() { C.sichek_dcmi_close() }
-func cStringBuffer(n int) (*C.char, []byte) {
-	b := make([]byte, n)
-	return (*C.char)(unsafe.Pointer(&b[0])), b
-}
-
-func cInit() int { return int(C.sichek_dcmi_init()) }
+func cInit() int          { return int(C.sichek_dcmi_init()) }
 func decodeDeviceList(raw []int32, n, rc, max int) ([]int, error) {
 	if rc != 0 {
 		return nil, &Error{Op: "device_list", Code: rc}

@@ -227,3 +227,63 @@ func TestClosedHandleReturnsUnsupportedInsteadOfCrashing(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
 }
+
+// Two components share the process-global DCMI handle: one Open per component,
+// one Close per component. Closing one handle must not unload the library the
+// other is still using, and the handle must be reopened cleanly after the last
+// Close.
+func TestTwoHandlesShareTheLibraryUntilTheLastClose(t *testing.T) {
+	so := buildStubDCMILibrary(t)
+	a, err := Open(so)
+	require.NoError(t, err)
+	b, err := Open(so)
+	require.NoError(t, err)
+
+	// Closing a must leave b fully usable.
+	a.Close()
+	require.NoError(t, b.Init())
+	ids, err := b.DeviceList()
+	require.NoError(t, err)
+	require.Equal(t, []int{3, 5}, ids)
+
+	// Close a second time: must not decrement the shared refcount again, so b
+	// still works.
+	a.Close()
+	ids, err = b.DeviceList()
+	require.NoError(t, err)
+	require.Equal(t, []int{3, 5}, ids)
+
+	// Last handle closed: calls on it are unsupported, not a crash.
+	b.Close()
+	ids, err = b.DeviceList()
+	require.Error(t, err)
+	require.Nil(t, ids)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
+	_, err = b.PortList(3)
+	require.True(t, errors.Is(err, ErrUnsupported), "got %v", err)
+
+	// A fresh Open after the last Close works again.
+	c, err := Open(so)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Init())
+	ids, err = c.DeviceList()
+	require.NoError(t, err)
+	require.Equal(t, []int{3, 5}, ids)
+}
+
+// Interleaved closes in any order leave the remaining handle usable, and a
+// failed dlopen leaves the refcount untouched so a later Open still works.
+func TestOpenFailureDoesNotHoldAReference(t *testing.T) {
+	so := buildStubDCMILibrary(t)
+	handle, err := Open(filepath.Join(t.TempDir(), "missing.so"))
+	require.Error(t, err)
+	require.Nil(t, handle)
+
+	d, err := Open(so)
+	require.NoError(t, err)
+	defer d.Close()
+	ids, err := d.DeviceList()
+	require.NoError(t, err)
+	require.Equal(t, []int{3, 5}, ids)
+}

@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 )
 
 var ErrUnsupported = errors.New("dcmi operation unsupported")
@@ -64,7 +65,10 @@ type Interface interface {
 // ComponentTypeIMU is the DCMI component type for the in-band management unit.
 const ComponentTypeIMU = 8
 
-type Dynamic struct{ path string }
+// Dynamic is one Open of the DCMI library. The C handle is shared and
+// reference counted (sichek_dcmi_open / sichek_dcmi_close); Close releases
+// this handle's single reference and is idempotent.
+type Dynamic struct{ closed atomic.Bool }
 type HBMInfo struct {
 	MemorySize        uint64
 	Frequency         uint32
@@ -96,7 +100,7 @@ func Open(path string) (*Dynamic, error) {
 	if path == "" {
 		return nil, fmt.Errorf("libdcmi.so not found")
 	}
-	d := &Dynamic{path: path}
+	d := &Dynamic{}
 	if err := d.open(path); err != nil {
 		return nil, err
 	}
@@ -122,8 +126,13 @@ func resolveLibraryPath() string {
 	}
 	return ""
 }
+
+// Close releases this handle's reference to the shared DCMI library. Calling
+// it more than once on the same *Dynamic is a no-op: only the first call
+// decrements the reference count. After the last handle's Close the library is
+// unloaded and further calls return ErrUnsupported.
 func (d *Dynamic) Close() {
-	if d != nil {
+	if d != nil && d.closed.CompareAndSwap(false, true) {
 		d.close()
 	}
 }

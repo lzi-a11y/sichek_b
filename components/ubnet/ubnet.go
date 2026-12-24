@@ -61,12 +61,22 @@ type component struct {
 var (
 	componentInstance *component
 	componentOnce     sync.Once
+	componentErr      error
 )
 
 func NewComponent(cfgFile, specFile string, ignored []string) (common.Component, error) {
-	var err error
-	componentOnce.Do(func() { componentInstance, err = newComponent(cfgFile, specFile, ignored) })
-	return componentInstance, err
+	componentOnce.Do(func() { componentInstance, componentErr = newComponent(cfgFile, specFile, ignored) })
+	// The singleton is built at most once. If that construction failed, the
+	// following calls skip the Once: return an untyped nil interface with the
+	// stored error, never the typed-nil *component (callers check
+	// `component == nil`, which misses a typed nil, and Start() would panic).
+	if componentInstance == nil {
+		if componentErr == nil {
+			return nil, fmt.Errorf("ubnet component initialization failed: component is nil but no error was returned")
+		}
+		return nil, componentErr
+	}
+	return componentInstance, componentErr
 }
 func newComponent(cfgFile, specFile string, ignored []string) (*component, error) {
 	cfg := &config.UbnetUserConfig{}
