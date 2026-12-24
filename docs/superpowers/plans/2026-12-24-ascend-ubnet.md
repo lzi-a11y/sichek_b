@@ -1,5 +1,7 @@
 # Ascend 950DT UB 网络巡检 Implementation Plan
 
+> **状态（2026-12-24）**：本计划已实现并落在本分支；评审与修复后的真机复验见 `docs/reports/2026-12-24-ascend-ubnet-field-regression.md`，设计与实测基线见 `docs/superpowers/specs/2026-12-24-ascend-ubnet-design.md`。下文保留为历史计划，复选框未回填；实际文件划分与计划略有出入（ascend checker 按一 checker 一文件拆分、未单独建 `runner.go` / `delta.go` / `check_link.go`），以代码为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox syntax for tracking.
 
 **Goal:** 在 Ascend950DT 节点增加 ascend 和 ubnet 两个组件，用 DCMI v2、hccn_tool、sysfs 和 ethtool 采集 NPU 健康及 UB 网络状态，并接入 CLI、daemon、Prometheus、snapshot 和 Kubernetes annotation。
