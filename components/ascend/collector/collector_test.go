@@ -293,7 +293,7 @@ func TestResampleAdvancesTimeWhenAnyECCSucceeds(t *testing.T) {
 	require.True(t, second.Time.After(first.Time))
 }
 
-func TestMakeResampleAfterFailedResampleKeepsBaseline(t *testing.T) {
+func TestResampleAfterFailedResampleKeepsBaseline(t *testing.T) {
 	mock := &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, ECCByID: map[int]dcmi.ECCInfo{0: {Enabled: true, TotalDoubleBit: 0}}}
 	c := New(mock, nil, &config.AscendSpec{DeviceCount: 1})
 	_, err := c.Collect(context.Background())
@@ -492,4 +492,61 @@ func (b *blockingDCMI) DeviceList() ([]int, error) {
 		})
 	}
 	return b.Mock.DeviceList()
+}
+
+type multiUtilCountingDCMI struct {
+	*dcmi.Mock
+	mu    sync.Mutex
+	calls int
+}
+
+func (d *multiUtilCountingDCMI) MultiUtil(id int) (dcmi.UtilizationInfo, error) {
+	d.mu.Lock()
+	d.calls++
+	d.mu.Unlock()
+	return d.Mock.MultiUtil(id)
+}
+func (d *multiUtilCountingDCMI) utilCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.calls
+}
+
+func TestCollectorReadsUtilizationAndRecordsFieldError(t *testing.T) {
+	m := &dcmi.Mock{
+		IDs:           []int{0, 1},
+		MultiUtilByID: map[int]dcmi.UtilizationInfo{0: {AIC: 51, AIV: 52, AICore: 53, NPU: 54}},
+		Errors:        map[string]error{"multi_util:1": errors.New("multi util unavailable")},
+	}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, got.Devices[0].Utilization)
+	require.Equal(t, dcmiUtil{AIC: 51, AIV: 52, AICore: 53, NPU: 54}, *got.Devices[0].Utilization)
+	require.Nil(t, got.Devices[1].Utilization)
+	require.Len(t, got.Devices[1].Errors, 1)
+	require.Equal(t, "utilization", got.Devices[1].Errors[0].Field)
+	require.True(t, got.Collection["telemetry"].Success)
+}
+
+func TestUtilizationFailureNeverFailsTelemetry(t *testing.T) {
+	m := &dcmi.Mock{
+		IDs:    []int{0, 1},
+		Errors: map[string]error{"multi_util:0": errors.New("boom"), "multi_util:1": errors.New("boom")},
+	}
+	got, err := New(m, nil, &config.AscendSpec{DeviceCount: 2}).Collect(context.Background())
+	require.NoError(t, err)
+	require.True(t, got.Collection["telemetry"].Success)
+	require.Equal(t, 2, countFieldErrors(got.Devices, "utilization"))
+}
+
+func TestResampleDoesNotReReadUtilization(t *testing.T) {
+	d := &multiUtilCountingDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}, MultiUtilByID: map[int]dcmi.UtilizationInfo{0: {AIC: 10}}}}
+	c := New(d, nil, &config.AscendSpec{DeviceCount: 1})
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, d.utilCalls())
+	second, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, d.utilCalls(), "Resample must not re-read utilization")
+	require.Equal(t, first.Devices[0].Utilization, second.Devices[0].Utilization)
 }

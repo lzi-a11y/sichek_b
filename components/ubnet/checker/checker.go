@@ -35,21 +35,9 @@ var pfcFields = []string{
 	"core_mib_txpausepkts",
 }
 
-var nicErrorFields = []string{
-	"rx_errors",
-	"tx_errors",
-	"rx_crc_errors",
-	"rx_missed_errors",
-	"rx_frame_errors",
-	"rx_fifo_errors",
-	"rx_length_errors",
-	"rx_over_errors",
-	"mac_rx_fcs_err_pkt_num",
-	"mac_rx_sym_err_pkt_num",
-	"mac_tx_err_all_pkt_num",
-	"netdev_tx_timeout",
-	"link_down_events_phy",
-}
+// nicErrorFields are the NIC counters ub_nic judges. The list is owned by the
+// collector, which keeps those counters when it narrows the ethtool stats.
+var nicErrorFields = collector.JudgedNICFields
 
 func portName(k collector.PortKey) string {
 	return fmt.Sprintf("%d/%d/%d", k.Device, k.UDie, k.Port)
@@ -153,8 +141,21 @@ func (c *ubSpeedChecker) Check(_ context.Context, data any) (*common.CheckerResu
 	return r, nil
 }
 
-func NewCheckers(spec *config.UbnetSpec) []common.Checker {
-	return []common.Checker{&ubLostChecker{spec: spec}, NewUBLinkChecker(), NewUBSpeedChecker(spec), &ubErrorsChecker{spec: spec}, &ubPFCChecker{spec: spec}, &ubNICChecker{}, &ubCollectChecker{}}
+// NewCheckers builds the checker list, dropping any checker whose Name() is in
+// ignored. Unknown names are ignored (same semantics as components/ovs).
+func NewCheckers(spec *config.UbnetSpec, ignored []string) []common.Checker {
+	all := []common.Checker{&ubLostChecker{spec: spec}, NewUBLinkChecker(), NewUBSpeedChecker(spec), &ubErrorsChecker{spec: spec}, &ubPFCChecker{spec: spec}, &ubNICChecker{}, &ubCollectChecker{}}
+	skip := make(map[string]bool, len(ignored))
+	for _, name := range ignored {
+		skip[name] = true
+	}
+	active := make([]common.Checker, 0, len(all))
+	for _, chk := range all {
+		if !skip[chk.Name()] {
+			active = append(active, chk)
+		}
+	}
+	return active
 }
 
 type ubLostChecker struct{ spec *config.UbnetSpec }

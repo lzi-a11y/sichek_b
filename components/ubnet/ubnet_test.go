@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -181,7 +182,7 @@ func newTestUbnetComponent(t *testing.T, d dcmi.Interface, runner hccn.Runner, s
 		ctx: context.Background(), cancel: func() {},
 		cfg:         cfg,
 		collector:   collector.New(d, runner, ubnetFakeSysfs{}, stats, spec, 10),
-		checkers:    checker.NewCheckers(spec),
+		checkers:    checker.NewCheckers(spec, nil),
 		spec:        spec,
 		cacheBuffer: make([]*common.Result, 2),
 		cacheInfo:   make([]common.Info, 2),
@@ -254,9 +255,9 @@ func TestOneShotHealthCheckCancelReturnsFirstSnapshot(t *testing.T) {
 func TestPrintInfoWithoutSnapshotPrintsCheckerReason(t *testing.T) {
 	comp := &component{}
 	res := collectionFailedResult(errors.New("open dcmi: libdcmi.so not found"))
-	pass := comp.PrintInfo(nil, res, true)
+	var pass bool
+	out := captureUbnetStdout(t, func() { pass = comp.PrintInfo(nil, res, true) })
 	require.False(t, pass)
-	out := captureUbnetStdout(t, func() { comp.PrintInfo(nil, res, true) })
 	require.Contains(t, out, "UBCollectionFailed")
 	require.Contains(t, out, "open dcmi: libdcmi.so not found")
 }
@@ -278,6 +279,9 @@ func captureUbnetStdout(t *testing.T, fn func()) string {
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 	os.Stdout = w
+	// Restore os.Stdout even if fn panics, so the pipe does not leak into
+	// later tests in this binary.
+	defer func() { os.Stdout = old }()
 	done := make(chan string)
 	go func() {
 		data, _ := io.ReadAll(r)
@@ -285,7 +289,6 @@ func captureUbnetStdout(t *testing.T, fn func()) string {
 	}()
 	fn()
 	_ = w.Close()
-	os.Stdout = old
 	return <-done
 }
 
@@ -318,4 +321,68 @@ func TestUBLostReportsSingleCardPortListFailureEndToEnd(t *testing.T) {
 	collect := ubnetFindChecker(res, "collect")
 	require.NotNil(t, collect)
 	require.Equal(t, consts.StatusNormal, collect.Status)
+}
+
+func TestUpdateRebuildsCheckersAndIsRaceFree(t *testing.T) {
+	d := &ubnetFakeDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}}
+	comp := newTestUbnetComponent(t, d, &ubnetFakeHCCN{}, &ubnetFakeStats{}, 0)
+	comp.started.Store(true)
+	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameUbnet, time.Second, comp.HealthCheck)
+	defer comp.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			cfg := &config.UbnetUserConfig{Ubnet: config.DefaultConfig()}
+			cfg.Ubnet.EnableMetrics = false
+			if i%2 == 0 {
+				cfg.Ubnet.IgnoredCheckers = []string{"ub_pfc"}
+			}
+			_ = comp.Update(cfg)
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		res, err := comp.HealthCheck(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, consts.ComponentNameUbnet, res.Item)
+	}
+	<-done
+	comp.cfgMutex.RLock()
+	checkers := comp.checkers
+	comp.cfgMutex.RUnlock()
+	require.Len(t, checkers, 7)
+	require.NoError(t, comp.Update(&config.UbnetUserConfig{Ubnet: &config.UbnetConfig{Enable: true, EnableMetrics: false, IgnoredCheckers: []string{"ub_pfc"}}}))
+	comp.cfgMutex.RLock()
+	defer comp.cfgMutex.RUnlock()
+	require.Len(t, comp.checkers, 6)
+	for _, chk := range comp.checkers {
+		require.NotEqual(t, "ub_pfc", chk.Name())
+	}
+}
+
+func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
+	t.Setenv("SICHEK_ASCEND_DCMI_PATH", filepath.Join(t.TempDir(), "nonexistent", "libdcmi.so"))
+	t.Run("ignored list from cfg is applied", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ubnet:\n  ignored_checkers: [ub_pfc, ub_nic]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", nil)
+		require.NoError(t, err)
+		names := make([]string, 0, len(comp.checkers))
+		for _, chk := range comp.checkers {
+			names = append(names, chk.Name())
+		}
+		require.ElementsMatch(t, []string{"ub_lost", "ub_link", "ub_speed", "ub_errors", "collect"}, names)
+		require.NoError(t, comp.Stop())
+	})
+	t.Run("flag list overrides cfg", func(t *testing.T) {
+		comp, err := newComponent("", "", []string{"ub_pfc"})
+		require.NoError(t, err)
+		for _, chk := range comp.checkers {
+			require.NotEqual(t, "ub_pfc", chk.Name())
+		}
+		require.Len(t, comp.checkers, 6)
+		require.NoError(t, comp.Stop())
+	})
 }

@@ -109,7 +109,8 @@ func newTestComponent(t *testing.T, d dcmi.Interface, window time.Duration) *com
 		ctx: context.Background(), cancel: func() {},
 		cfg:         cfg,
 		collector:   collector.New(d, nil, spec),
-		checkers:    checker.NewCheckers(spec),
+		checkers:    checker.NewCheckers(spec, nil),
+		spec:        spec,
 		cacheBuffer: make([]*common.Result, 2),
 		cacheInfo:   make([]common.Info, 2),
 	}
@@ -220,4 +221,71 @@ func captureStdout(t *testing.T, fn func()) string {
 	_ = w.Close()
 	os.Stdout = old
 	return <-done
+}
+
+func TestNewComponentIgnoresConfiguredCheckers(t *testing.T) {
+	t.Setenv("SICHEK_ASCEND_DCMI_PATH", filepath.Join(t.TempDir(), "nonexistent", "libdcmi.so"))
+	t.Run("ignored list from cfg is applied", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "cfg.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("ascend:\n  ignored_checkers: [hbm_ecc, boot]\n"), 0o644))
+		comp, err := newComponent(cfgPath, "", nil)
+		require.NoError(t, err)
+		names := make([]string, 0, len(comp.checkers))
+		for _, chk := range comp.checkers {
+			names = append(names, chk.Name())
+		}
+		require.NotContains(t, names, "hbm_ecc")
+		require.NotContains(t, names, "boot")
+		require.Contains(t, names, "collect")
+		require.NoError(t, comp.Stop())
+	})
+	t.Run("flag list overrides cfg", func(t *testing.T) {
+		comp, err := newComponent("", "", []string{"fault_code"})
+		require.NoError(t, err)
+		for _, chk := range comp.checkers {
+			require.NotEqual(t, "fault_code", chk.Name())
+		}
+		require.Len(t, comp.checkers, 7)
+		require.NoError(t, comp.Stop())
+	})
+}
+
+func TestUpdateRebuildsCheckersAndIsRaceFree(t *testing.T) {
+	d := &switchingECCDCMI{Mock: &dcmi.Mock{IDs: []int{0}, HealthByID: map[int]uint32{0: 0}}}
+	comp := newTestComponent(t, d, 0)
+	comp.started.Store(true)
+	comp.service = common.NewCommonService(context.Background(), comp.cfg, consts.ComponentNameAscend, time.Second, comp.HealthCheck)
+	defer comp.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			cfg := &config.AscendUserConfig{Ascend: config.DefaultConfig()}
+			cfg.Ascend.EnableMetrics = false
+			if i%2 == 0 {
+				cfg.Ascend.IgnoredCheckers = []string{"hbm_ecc"}
+			}
+			_ = comp.Update(cfg)
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		res, err := comp.HealthCheck(context.Background())
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, consts.ComponentNameAscend, res.Item)
+	}
+	<-done
+	// Final Update carried an empty ignored list, so every checker is back.
+	comp.cfgMutex.RLock()
+	checkers := comp.checkers
+	comp.cfgMutex.RUnlock()
+	require.Len(t, checkers, 8)
+	require.NoError(t, comp.Update(&config.AscendUserConfig{Ascend: &config.AscendConfig{Enable: true, EnableMetrics: false, IgnoredCheckers: []string{"hbm_ecc"}}}))
+	comp.cfgMutex.RLock()
+	defer comp.cfgMutex.RUnlock()
+	require.Len(t, comp.checkers, 7)
+	for _, chk := range comp.checkers {
+		require.NotEqual(t, "hbm_ecc", chk.Name())
+	}
 }

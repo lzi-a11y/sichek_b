@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/components/ubnet/collector"
 	"github.com/scitix/sichek/components/ubnet/config"
 	"github.com/scitix/sichek/consts"
@@ -113,7 +114,7 @@ func TestUBSpeedCheckerCriticalWinsOverEarlierWidthWarning(t *testing.T) {
 }
 
 func TestUBLostCheckerDetectsMissingPortsPerDevice(t *testing.T) {
-	c := NewCheckers(&config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 2})
+	c := NewCheckers(&config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 2}, nil)
 	lost := c[0]
 	s := &collector.Snapshot{
 		HostPorts: []collector.HostPortSnapshot{{Name: "hrn5_0"}},
@@ -285,4 +286,45 @@ func TestUBCollectCheckerStaleRoundsAndEmptyHostPorts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, consts.LevelCritical, got.Level)
 	require.Contains(t, got.Detail, "port enumeration failed")
+}
+
+func checkerNames(checkers []common.Checker) []string {
+	names := make([]string, 0, len(checkers))
+	for _, c := range checkers {
+		names = append(names, c.Name())
+	}
+	return names
+}
+
+func TestNewCheckersHonoursIgnoredList(t *testing.T) {
+	spec := &config.UbnetSpec{HRN5Count: 1, PortsPerDevice: 1}
+	all := []string{"ub_lost", "ub_link", "ub_speed", "ub_errors", "ub_pfc", "ub_nic", "collect"}
+
+	t.Run("empty list keeps every checker", func(t *testing.T) {
+		require.Equal(t, all, checkerNames(NewCheckers(spec, nil)))
+		require.Equal(t, all, checkerNames(NewCheckers(spec, []string{})))
+	})
+	t.Run("named checker is dropped and the others stay", func(t *testing.T) {
+		got := checkerNames(NewCheckers(spec, []string{"ub_pfc"}))
+		require.NotContains(t, got, "ub_pfc")
+		require.ElementsMatch(t, []string{"ub_lost", "ub_link", "ub_speed", "ub_errors", "ub_nic", "collect"}, got)
+	})
+	t.Run("unknown name drops nothing", func(t *testing.T) {
+		require.Equal(t, all, checkerNames(NewCheckers(spec, []string{"no_such_checker"})))
+	})
+	t.Run("collect can be ignored without changing the rest", func(t *testing.T) {
+		got := checkerNames(NewCheckers(spec, []string{"collect"}))
+		require.NotContains(t, got, "collect")
+		require.Equal(t, []string{"ub_lost", "ub_link", "ub_speed", "ub_errors", "ub_pfc", "ub_nic"}, got)
+	})
+}
+
+// The collector narrows the NIC counters to the error-class subset before the
+// snapshot reaches the checkers. Every field ub_nic judges must survive that
+// filter, otherwise a real increase would be judged against a missing counter.
+func TestJudgedNICFieldsPassCollectorFilter(t *testing.T) {
+	require.Len(t, nicErrorFields, 13)
+	for _, name := range nicErrorFields {
+		require.True(t, collector.KeepNICCounter(name), name)
+	}
 }

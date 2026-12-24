@@ -27,9 +27,11 @@ func normal(name, errorName string) *common.CheckerResult {
 	return &common.CheckerResult{Name: name, ErrorName: errorName, Status: consts.StatusNormal, Level: consts.LevelInfo}
 }
 
-func NewCheckers(spec *config.AscendSpec) []common.Checker {
+// NewCheckers builds the checker list, dropping any checker whose Name() is in
+// ignored. Unknown names are ignored (same semantics as components/ovs).
+func NewCheckers(spec *config.AscendSpec, ignored []string) []common.Checker {
 	sysfsCount := func(*collector.Snapshot) (int, error) { return sysfs.NewReader("").DavinciCount() }
-	return []common.Checker{
+	all := []common.Checker{
 		NewDeviceLostChecker(spec, sysfsCount),
 		NewFaultCodeChecker(spec.FaultCodeOverrides),
 		&temperatureChecker{spec: spec},
@@ -39,4 +41,15 @@ func NewCheckers(spec *config.AscendSpec) []common.Checker {
 		&bootChecker{},
 		&collectChecker{},
 	}
+	skip := make(map[string]bool, len(ignored))
+	for _, name := range ignored {
+		skip[name] = true
+	}
+	active := make([]common.Checker, 0, len(all))
+	for _, chk := range all {
+		if !skip[chk.Name()] {
+			active = append(active, chk)
+		}
+	}
+	return active
 }

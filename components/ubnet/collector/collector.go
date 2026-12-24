@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scitix/sichek/components/ubnet/config"
@@ -75,6 +76,14 @@ func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	out, err := c.collectOnce(ctx)
 	c.mu.Lock()
 	if err == nil {
+		// Rounds without the slow sweep have no "speed" key: carry the last
+		// sweep's state forward so the source series does not flap and a
+		// failed sweep stays failed until the next one (spec §5.3).
+		if _, ok := out.Collection["speed"]; !ok && c.last != nil {
+			if prev, ok := c.last.Collection["speed"]; ok {
+				out.Collection["speed"] = prev
+			}
+		}
 		out.StaleRounds = 0
 		c.last = clone(out)
 		c.staleRounds = 0
@@ -96,21 +105,36 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		return out, nil
 	}
 	out.Collection["sysfs"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	nicFailed := 0
 	for _, host := range hosts {
 		h := HostPortSnapshot{Name: host.Name, State: host.State, PhysState: host.PhysState, Rate: host.Rate, LinkLayer: host.LinkLayer, Netdev: host.Netdev}
+		h.RateGbps, _ = ParseRateGbps(host.Rate)
 		h.OperState, _ = c.sysfs.NetdevState(host.Netdev)
 		counters, statsErr := c.stats.Stats(ctx, host.Netdev)
 		c.mu.Lock()
 		if statsErr != nil || counters == nil {
+			nicFailed++
 			h.Counters = map[string]uint64{}
 			h.CounterDelta = map[string]uint64{}
 		} else {
-			h.Counters = copyCounters(counters)
-			h.CounterDelta = delta(h.Counters, c.previousNic[host.Netdev])
+			// Delta is computed on the raw counters, then both the snapshot's
+			// counters and its delta are narrowed to the error-class subset
+			// (see KeepNICCounter). The baseline only needs the kept keys.
+			raw := copyCounters(counters)
+			rawDelta := delta(raw, c.previousNic[host.Netdev])
+			h.Counters = filterNICCounters(raw)
+			h.CounterDelta = filterNICCounters(rawDelta)
 			c.previousNic[host.Netdev] = copyCounters(h.Counters)
 		}
 		c.mu.Unlock()
 		out.HostPorts = append(out.HostPorts, h)
+	}
+	// A single failed `ethtool -S` stays visible in the port's empty counter
+	// maps; the source only fails when every host port's read failed.
+	if len(hosts) > 0 && nicFailed >= len(hosts) {
+		out.Collection["nic"] = CollectionState{Error: fmt.Sprintf("ethtool stats read failed on %d/%d ports", nicFailed, len(hosts))}
+	} else {
+		out.Collection["nic"] = CollectionState{Success: true, LastSuccess: time.Now()}
 	}
 	ids, err := c.dcmi.DeviceList()
 	if err != nil {
@@ -127,6 +151,7 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	var mu sync.Mutex
 	speedSuccess := true
 	speedAttempted := false
+	statsFailed := 0
 	for i, id := range ids {
 		wg.Add(1)
 		go func(i, id int) {
@@ -153,6 +178,9 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 				stats, statsErr := c.dcmi.PortPktStats(id, p.UDie, p.Port)
 				snap := PortSnapshot{Key: PortKey{id, p.UDie, p.Port}, Mode: p.Mode}
 				if statsErr != nil {
+					mu.Lock()
+					statsFailed++
+					mu.Unlock()
 					snap.Counters = map[string]uint64{}
 					snap.CounterDelta = map[string]uint64{}
 				} else {
@@ -202,6 +230,13 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 	}
 	out.Collection["ports"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.PortListOK }), "port enumeration failed")
 	out.Collection["link"] = collectionState(len(out.Devices), countDevices(out.Devices, func(d DeviceSnapshot) bool { return !d.DevInfoOK }), "dev_info read failed")
+	// All-or-nothing like ports/link: one port whose stats read failed keeps
+	// the source successful (its empty counter maps show the gap).
+	if len(out.Ports) > 0 && statsFailed >= len(out.Ports) {
+		out.Collection["counters"] = CollectionState{Error: fmt.Sprintf("port stats read failed on %d/%d ports", statsFailed, len(out.Ports))}
+	} else {
+		out.Collection["counters"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	}
 	if speedAttempted {
 		out.Collection["speed"] = CollectionState{Success: speedSuccess, LastSuccess: time.Now()}
 	}
@@ -234,14 +269,18 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 	if ctx.Err() != nil {
 		return out, nil
 	}
+	var succeeded atomic.Bool
 	for i := range out.HostPorts {
 		h := &out.HostPorts[i]
 		counters, err := c.stats.Stats(ctx, h.Netdev)
 		c.mu.Lock()
 		if err == nil && counters != nil {
-			h.Counters = copyCounters(counters)
-			h.CounterDelta = delta(h.Counters, c.previousNic[h.Netdev])
+			raw := copyCounters(counters)
+			rawDelta := delta(raw, c.previousNic[h.Netdev])
+			h.Counters = filterNICCounters(raw)
+			h.CounterDelta = filterNICCounters(rawDelta)
 			c.previousNic[h.Netdev] = copyCounters(h.Counters)
+			succeeded.Store(true)
 		}
 		c.mu.Unlock()
 	}
@@ -265,10 +304,14 @@ func (c *Collector) Resample(ctx context.Context) (*Snapshot, error) {
 			}
 			p.CounterDelta = delta(p.Counters, c.previous[key])
 			c.previous[key] = copyCounters(p.Counters)
+			succeeded.Store(true)
 		}(i, p, key)
 	}
 	wg.Wait()
-	out.Time = time.Now()
+	// Nothing was re-read: the snapshot must not look fresher than its data.
+	if succeeded.Load() {
+		out.Time = time.Now()
+	}
 	return out, nil
 }
 

@@ -26,9 +26,13 @@ import (
 )
 
 type component struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	cfg         *config.AscendUserConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	cfg    *config.AscendUserConfig
+	// cfgMutex guards cfg and checkers against a concurrent Update (the
+	// CommonService loop calls HealthCheck on a ticker).
+	cfgMutex    sync.RWMutex
+	spec        *config.AscendSpec
 	collector   *collector.Collector
 	checkers    []common.Checker
 	metrics     *ascmetrics.Metrics
@@ -65,9 +69,9 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 	if err != nil {
 		return nil, err
 	}
-	checks := checker.NewCheckers(spec)
+	checks := checker.NewCheckers(spec, cfg.Ascend.IgnoredCheckers)
 	ctx, cancel := context.WithCancel(context.Background())
-	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ascmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ascend.CacheSize), cacheInfo: make([]common.Info, cfg.Ascend.CacheSize)}
+	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, spec: spec, checkers: checks, metrics: ascmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ascend.CacheSize), cacheInfo: make([]common.Info, cfg.Ascend.CacheSize)}
 	// A missing or broken DCMI library must not prevent constructing the
 	// component: HealthCheck reports it as a Critical collection result so CLI
 	// prints FAIL and the daemon publishes a result instead of going silent.
@@ -108,23 +112,26 @@ func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
 		c.storeResult(result, nil)
 		return result, nil
 	}
+	c.cfgMutex.RLock()
+	cfg, checkers := c.cfg, c.checkers
+	c.cfgMutex.RUnlock()
 	info, err := c.collector.Collect(ctx)
 	if err != nil {
 		result := collectionFailedResult(err)
 		c.storeResult(result, info)
 		return result, nil
 	}
-	if !c.started.Load() && c.cfg.Ascend.OneShotDeltaWindow.Duration > 0 {
-		if waitDuration(ctx, c.cfg.Ascend.OneShotDeltaWindow.Duration) {
+	if !c.started.Load() && cfg.Ascend.OneShotDeltaWindow.Duration > 0 {
+		if waitDuration(ctx, cfg.Ascend.OneShotDeltaWindow.Duration) {
 			if resampled, resErr := c.collector.Resample(ctx); resErr == nil {
 				info = resampled
 			}
 		}
 	}
-	if c.cfg.Ascend.EnableMetrics {
+	if cfg.Ascend.EnableMetrics {
 		c.metrics.Export(info)
 	}
-	result := common.Check(ctx, c.Name(), info, c.checkers)
+	result := common.Check(ctx, c.Name(), info, checkers)
 	c.storeResult(result, info)
 	return result, nil
 }
@@ -194,8 +201,11 @@ func (c *component) Stop() error {
 }
 func (c *component) Status() bool { return c.service.Status() }
 func (c *component) GetTimeout() time.Duration {
-	if c.cfg.Ascend.QueryInterval.Duration > 0 {
-		return c.cfg.Ascend.QueryInterval.Duration
+	c.cfgMutex.RLock()
+	cfg := c.cfg
+	c.cfgMutex.RUnlock()
+	if cfg.Ascend.QueryInterval.Duration > 0 {
+		return cfg.Ascend.QueryInterval.Duration
 	}
 	return consts.CmdTimeout
 }
@@ -204,7 +214,14 @@ func (c *component) Update(cfg common.ComponentUserConfig) error {
 	if !ok {
 		return fmt.Errorf("update wrong config type for ascend")
 	}
+	var ignored []string
+	if v.Ascend != nil {
+		ignored = v.Ascend.IgnoredCheckers
+	}
+	c.cfgMutex.Lock()
 	c.cfg = v
+	c.checkers = checker.NewCheckers(c.spec, ignored)
+	c.cfgMutex.Unlock()
 	return c.service.Update(cfg)
 }
 func (c *component) PrintInfo(info common.Info, result *common.Result, summary bool) bool {

@@ -19,15 +19,18 @@ type FaultCode struct {
 	Description string `json:"description,omitempty"`
 }
 type DeviceSnapshot struct {
-	ID          int          `json:"id"`
-	Health      uint32       `json:"health"`
-	HealthOK    bool         `json:"health_ok"`
-	Temperature *int         `json:"temperature_celsius,omitempty"`
-	Power       *float32     `json:"power_watts,omitempty"`
-	Voltage     *float32     `json:"voltage_volts,omitempty"`
-	HBM         *dcmiHBM     `json:"hbm,omitempty"`
-	ECC         *dcmiECC     `json:"ecc,omitempty"`
-	BootStatus  *uint32      `json:"boot_status,omitempty"`
+	ID          int      `json:"id"`
+	Health      uint32   `json:"health"`
+	HealthOK    bool     `json:"health_ok"`
+	Temperature *int     `json:"temperature_celsius,omitempty"`
+	Power       *float32 `json:"power_watts,omitempty"`
+	Voltage     *float32 `json:"voltage_volts,omitempty"`
+	HBM         *dcmiHBM `json:"hbm,omitempty"`
+	ECC         *dcmiECC `json:"ecc,omitempty"`
+	BootStatus  *uint32  `json:"boot_status,omitempty"`
+	// Utilization is report-only (spec §5.1 "只上报"): a read failure is
+	// recorded in Errors but never decides a collection source's state.
+	Utilization *dcmiUtil    `json:"utilization,omitempty"`
 	FaultCodes  []FaultCode  `json:"fault_codes,omitempty"`
 	Errors      []FieldError `json:"errors,omitempty"`
 }
@@ -36,6 +39,12 @@ type dcmiHBM struct {
 	UsedMiB              uint64 `json:"used_mib"`
 	TemperatureCelsius   int    `json:"temperature_celsius"`
 	BandwidthUtilization uint32 `json:"bandwidth_utilization"`
+}
+type dcmiUtil struct {
+	AIC    uint32 `json:"aic"`
+	AIV    uint32 `json:"aiv"`
+	AICore uint32 `json:"aicore"`
+	NPU    uint32 `json:"npu"`
 }
 type dcmiECC struct {
 	Enabled                bool   `json:"enabled"`

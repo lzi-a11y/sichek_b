@@ -7,6 +7,7 @@ import (
 
 	"github.com/scitix/sichek/components/ascend/collector"
 	"github.com/scitix/sichek/components/ascend/config"
+	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
 	"github.com/stretchr/testify/require"
@@ -364,4 +365,35 @@ func TestDeviceLostMatrix(t *testing.T) {
 			require.Equal(t, tc.wantErr, got.ErrorName)
 		})
 	}
+}
+
+func checkerNames(checkers []common.Checker) []string {
+	names := make([]string, 0, len(checkers))
+	for _, c := range checkers {
+		names = append(names, c.Name())
+	}
+	return names
+}
+
+func TestNewCheckersHonoursIgnoredList(t *testing.T) {
+	spec := &config.AscendSpec{DeviceCount: 8}
+	all := []string{"device_lost", "fault_code", "temperature", "power_voltage", "hbm_ecc", "software", "boot", "collect"}
+
+	t.Run("empty list keeps every checker", func(t *testing.T) {
+		require.Equal(t, all, checkerNames(NewCheckers(spec, nil)))
+		require.Equal(t, all, checkerNames(NewCheckers(spec, []string{})))
+	})
+	t.Run("named checker is dropped and the others stay", func(t *testing.T) {
+		got := checkerNames(NewCheckers(spec, []string{"hbm_ecc"}))
+		require.NotContains(t, got, "hbm_ecc")
+		require.ElementsMatch(t, []string{"device_lost", "fault_code", "temperature", "power_voltage", "software", "boot", "collect"}, got)
+	})
+	t.Run("unknown name drops nothing", func(t *testing.T) {
+		require.Equal(t, all, checkerNames(NewCheckers(spec, []string{"no_such_checker"})))
+	})
+	t.Run("collect can be ignored without changing the rest", func(t *testing.T) {
+		got := checkerNames(NewCheckers(spec, []string{"collect"}))
+		require.NotContains(t, got, "collect")
+		require.Equal(t, []string{"device_lost", "fault_code", "temperature", "power_voltage", "hbm_ecc", "software", "boot"}, got)
+	})
 }

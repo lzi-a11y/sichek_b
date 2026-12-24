@@ -27,9 +27,12 @@ import (
 )
 
 type component struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	cfg         *config.UbnetUserConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	cfg    *config.UbnetUserConfig
+	// cfgMutex guards cfg and checkers against a concurrent Update (the
+	// CommonService loop calls HealthCheck on a ticker).
+	cfgMutex    sync.RWMutex
 	collector   *collector.Collector
 	checkers    []common.Checker
 	metrics     *ubmetrics.Metrics
@@ -68,7 +71,7 @@ func newComponent(cfgFile, specFile string, ignored []string) (*component, error
 		return nil, err
 	}
 	runner := hccn.NewRunner("", cfg.Ubnet.HCCNTimeout.Duration, cfg.Ubnet.HCCNMaxParallel)
-	checks := checker.NewCheckers(spec)
+	checks := checker.NewCheckers(spec, cfg.Ubnet.IgnoredCheckers)
 	ctx, cancel := context.WithCancel(context.Background())
 	comp := &component{ctx: ctx, cancel: cancel, cfg: cfg, checkers: checks, metrics: ubmetrics.New(), cacheBuffer: make([]*common.Result, cfg.Ubnet.CacheSize), cacheInfo: make([]common.Info, cfg.Ubnet.CacheSize), spec: spec}
 	// A missing or broken DCMI library must not prevent constructing the
@@ -124,23 +127,26 @@ func (c *component) HealthCheck(ctx context.Context) (*common.Result, error) {
 		c.storeResult(result, nil)
 		return result, nil
 	}
+	c.cfgMutex.RLock()
+	cfg, checkers := c.cfg, c.checkers
+	c.cfgMutex.RUnlock()
 	info, err := c.collector.Collect(ctx)
 	if err != nil {
 		result := collectionFailedResult(err)
 		c.storeResult(result, info)
 		return result, nil
 	}
-	if !c.started.Load() && c.cfg.Ubnet.OneShotDeltaWindow.Duration > 0 {
-		if waitDuration(ctx, c.cfg.Ubnet.OneShotDeltaWindow.Duration) {
+	if !c.started.Load() && cfg.Ubnet.OneShotDeltaWindow.Duration > 0 {
+		if waitDuration(ctx, cfg.Ubnet.OneShotDeltaWindow.Duration) {
 			if resampled, resErr := c.collector.Resample(ctx); resErr == nil {
 				info = resampled
 			}
 		}
 	}
-	if c.cfg.Ubnet.EnableMetrics {
+	if cfg.Ubnet.EnableMetrics {
 		c.metrics.Export(info)
 	}
-	result := common.Check(ctx, c.Name(), info, c.checkers)
+	result := common.Check(ctx, c.Name(), info, checkers)
 	c.storeResult(result, info)
 	return result, nil
 }
@@ -210,8 +216,11 @@ func (c *component) Stop() error {
 }
 func (c *component) Status() bool { return c.service.Status() }
 func (c *component) GetTimeout() time.Duration {
-	if c.cfg.Ubnet.QueryInterval.Duration > 0 {
-		return c.cfg.Ubnet.QueryInterval.Duration
+	c.cfgMutex.RLock()
+	cfg := c.cfg
+	c.cfgMutex.RUnlock()
+	if cfg.Ubnet.QueryInterval.Duration > 0 {
+		return cfg.Ubnet.QueryInterval.Duration
 	}
 	return consts.UbnetCmdTimeout
 }
@@ -220,7 +229,14 @@ func (c *component) Update(cfg common.ComponentUserConfig) error {
 	if !ok {
 		return fmt.Errorf("update wrong config type for ubnet")
 	}
+	var ignored []string
+	if v.Ubnet != nil {
+		ignored = v.Ubnet.IgnoredCheckers
+	}
+	c.cfgMutex.Lock()
 	c.cfg = v
+	c.checkers = checker.NewCheckers(c.spec, ignored)
+	c.cfgMutex.Unlock()
 	return c.service.Update(cfg)
 }
 func (c *component) PrintInfo(info common.Info, result *common.Result, summary bool) bool {

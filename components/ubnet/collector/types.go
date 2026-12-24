@@ -19,10 +19,12 @@ type PortSnapshot struct {
 	CounterDelta     map[string]uint64 `json:"counter_delta,omitempty"`
 }
 type HostPortSnapshot struct {
-	Name, State, PhysState, Rate, LinkLayer, Netdev string            `json:",omitempty"`
-	OperState                                       string            `json:"oper_state,omitempty"`
-	Counters                                        map[string]uint64 `json:"counters,omitempty"`
-	CounterDelta                                    map[string]uint64 `json:"counter_delta,omitempty"`
+	Name, State, PhysState, Rate, LinkLayer, Netdev string `json:",omitempty"`
+	OperState                                       string `json:"oper_state,omitempty"`
+	// RateGbps is the speed parsed from the sysfs Rate string (0 when unknown).
+	RateGbps     int               `json:"rate_gbps,omitempty"`
+	Counters     map[string]uint64 `json:"counters,omitempty"`
+	CounterDelta map[string]uint64 `json:"counter_delta,omitempty"`
 }
 type DeviceSnapshot struct {
 	ID         int      `json:"id"`

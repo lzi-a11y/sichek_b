@@ -7,6 +7,7 @@ import (
 
 	"github.com/scitix/sichek/components/ubnet/config"
 	"github.com/scitix/sichek/pkg/ascend/dcmi"
+	"github.com/scitix/sichek/pkg/ascend/ethtool"
 	"github.com/scitix/sichek/pkg/ascend/hccn"
 	"github.com/scitix/sichek/pkg/ascend/sysfs"
 	"github.com/stretchr/testify/require"
@@ -412,4 +413,309 @@ func TestCollectorCounterResetYieldsZeroDelta(t *testing.T) {
 	require.Equal(t, uint64(2), inc.Ports[0].CounterDelta["crc_error_sum"])
 	require.Equal(t, uint64(9), inc.HostPorts[0].Counters["rx_crc_errors"])
 	require.Equal(t, uint64(2), inc.HostPorts[0].CounterDelta["rx_crc_errors"])
+}
+
+// perNetdevStats serves a different counter set (or error) per netdev.
+type perNetdevStats struct {
+	values map[string]map[string]uint64
+	errs   map[string]error
+}
+
+func (p *perNetdevStats) Stats(_ context.Context, netdev string) (map[string]uint64, error) {
+	if err, ok := p.errs[netdev]; ok {
+		return nil, err
+	}
+	if v, ok := p.values[netdev]; ok {
+		return v, nil
+	}
+	return map[string]uint64{}, nil
+}
+
+// speedHCCN is a fake hccn runner whose speed sweep can be made to fail.
+type speedHCCN struct {
+	err error
+}
+
+func (f *speedHCCN) DevInfo(_ context.Context, id int) (hccn.DevInfo, error) {
+	return hccn.DevInfo{Device: id, Ports: []hccn.LinkInfo{{Device: id, UDie: 1, Port: 0, LinkStatus: "UP", SpeedAbilityGbps: 400}}}, nil
+}
+func (f *speedHCCN) Speed(_ context.Context, id, udie, port int) (hccn.SpeedInfo, error) {
+	if f.err != nil {
+		return hccn.SpeedInfo{}, f.err
+	}
+	return hccn.SpeedInfo{Device: id, UDie: udie, Port: port, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, nil
+}
+func (f *speedHCCN) Version(context.Context, int) (hccn.VersionInfo, error) {
+	return hccn.VersionInfo{}, nil
+}
+
+func TestParseRateGbps(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"400 Gb/sec (8X HDR)", 400, true},
+		{"400 Gb/sec", 400, true},
+		{"200Gb/sec", 200, true},
+		{"100 Gb/sec (4X FDR)", 100, true},
+		{"400 Gb/s", 400, true},
+		{"400 GB/SEC (8X HDR)", 400, true},
+		{"  400 Gb/sec (8X HDR)  ", 400, true},
+		{"", 0, false},
+		{"   ", 0, false},
+		{"garbage", 0, false},
+		{"Gb/sec", 0, false},
+		{"400", 0, false},
+		{"400 Mb/sec", 0, false},
+		{"1000 Mb/sec (4X FDR)", 0, false},
+		{"400 Gb/secs", 0, false},
+		{"400.5 Gb/sec", 0, false},
+		{"-400 Gb/sec", 0, false},
+		{"400 Gb/secX", 0, false},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			got, ok := ParseRateGbps(tc.in)
+			require.Equal(t, tc.ok, ok)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestCollectorStoresRateGbpsOnHostPort(t *testing.T) {
+	m := &dcmi.Mock{}
+	sys := fakeSysfs{ports: []sysfs.Port{
+		{Name: "hrn5_0", Netdev: "ens0f0", Rate: "400 Gb/sec (8X HDR)"},
+		{Name: "hrn5_1", Netdev: "ens0f1", Rate: "garbage"},
+	}}
+	got, err := New(m, fakeHCCN{}, sys, fakeStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+	require.NoError(t, err)
+	require.Len(t, got.HostPorts, 2)
+	require.Equal(t, 400, got.HostPorts[0].RateGbps)
+	require.Equal(t, "400 Gb/sec (8X HDR)", got.HostPorts[0].Rate, "the raw rate string is kept")
+	require.Equal(t, 0, got.HostPorts[1].RateGbps)
+}
+
+func TestCountersSourceFailsOnlyWhenEveryPortFails(t *testing.T) {
+	t.Run("all ports fail", func(t *testing.T) {
+		m := &dcmi.Mock{
+			IDs:       []int{0, 1},
+			PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}},
+			Errors: map[string]error{
+				"port_pkt_stats:0/1/0": errors.New("stats unavailable"),
+				"port_pkt_stats:1/1/0": errors.New("stats unavailable"),
+			},
+		}
+		got, err := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["counters"].Success)
+		require.Equal(t, "port stats read failed on 2/2 ports", got.Collection["counters"].Error)
+		require.True(t, got.Collection["ports"].Success)
+		require.True(t, got.Collection["link"].Success)
+	})
+	t.Run("one port fails stays success", func(t *testing.T) {
+		m := &dcmi.Mock{
+			IDs:       []int{0, 1},
+			PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}, 1: {{Mode: 0, UDie: 1, Port: 0}}},
+			Errors:    map[string]error{"port_pkt_stats:1/1/0": errors.New("stats unavailable")},
+		}
+		got, err := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["counters"].Success)
+		require.False(t, got.Collection["counters"].LastSuccess.IsZero())
+	})
+	t.Run("no ports at all is not a counters failure", func(t *testing.T) {
+		m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 2, UDie: 1, Port: 8}}}}
+		got, err := New(m, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["counters"].Success)
+	})
+}
+
+func TestNICSourceFailsOnlyWhenEveryReadFails(t *testing.T) {
+	sys := fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}, {Name: "hrn5_1", Netdev: "ens0f1"}}}
+	t.Run("all reads fail", func(t *testing.T) {
+		stats := &perNetdevStats{errs: map[string]error{"ens0f0": errors.New("ethtool failed"), "ens0f1": errors.New("ethtool failed")}}
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, sys, stats, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["nic"].Success)
+		require.Equal(t, "ethtool stats read failed on 2/2 ports", got.Collection["nic"].Error)
+		require.True(t, got.Collection["sysfs"].Success)
+	})
+	t.Run("a nil counter map counts as a failed read", func(t *testing.T) {
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, sys, nilStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["nic"].Success)
+	})
+	t.Run("an empty but non-nil counter map is a successful read", func(t *testing.T) {
+		stats := &perNetdevStats{values: map[string]map[string]uint64{"ens0f0": {}, "ens0f1": {}}}
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, sys, stats, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["nic"].Success)
+	})
+	t.Run("one read fails stays success", func(t *testing.T) {
+		stats := &perNetdevStats{values: map[string]map[string]uint64{"ens0f0": {"rx_crc_errors": 1}}, errs: map[string]error{"ens0f1": errors.New("ethtool failed")}}
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, sys, stats, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["nic"].Success)
+	})
+	t.Run("no host ports is not a nic failure", func(t *testing.T) {
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Collection["nic"].Success)
+	})
+	t.Run("sysfs failure invents no nic source", func(t *testing.T) {
+		got, err := New(&dcmi.Mock{}, fakeHCCN{}, failingSysfs{}, fakeStats{}, &config.UbnetSpec{}, 10).Collect(context.Background())
+		require.NoError(t, err)
+		require.False(t, got.Collection["sysfs"].Success)
+		require.NotContains(t, got.Collection, "nic")
+		require.NotContains(t, got.Collection, "counters")
+	})
+}
+
+type nilStats struct{}
+
+func (nilStats) Stats(context.Context, string) (map[string]uint64, error) { return nil, nil }
+
+type failingSysfs struct{ fakeSysfs }
+
+func (failingSysfs) Ports() ([]sysfs.Port, error) { return nil, errors.New("no hrn5 ports found") }
+
+func TestSpeedStateCarriedForwardAcrossNonSlowRounds(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}}
+	runner := &speedHCCN{}
+	c := New(m, runner, fakeSysfs{}, fakeStats{}, &config.UbnetSpec{HRN5Count: 1}, 2)
+
+	r1, err := c.Collect(context.Background()) // slow round, sweep succeeds
+	require.NoError(t, err)
+	require.True(t, r1.Collection["speed"].Success)
+
+	r2, err := c.Collect(context.Background()) // non-slow round: state carried forward
+	require.NoError(t, err)
+	require.True(t, r2.Collection["speed"].Success)
+	require.Equal(t, r1.Collection["speed"], r2.Collection["speed"])
+	require.Equal(t, 0, r2.Ports[0].SpeedGbps, "the snapshot itself is not back-filled, only the source state")
+
+	runner.err = errors.New("speed sweep failed")
+	r3, err := c.Collect(context.Background()) // slow round, sweep fails
+	require.NoError(t, err)
+	require.False(t, r3.Collection["speed"].Success)
+
+	r4, err := c.Collect(context.Background()) // non-slow round: failure stays until the next sweep
+	require.NoError(t, err)
+	require.False(t, r4.Collection["speed"].Success)
+	require.Equal(t, r3.Collection["speed"], r4.Collection["speed"])
+
+	runner.err = nil
+	r5, err := c.Collect(context.Background()) // slow round, sweep succeeds again
+	require.NoError(t, err)
+	require.True(t, r5.Collection["speed"].Success)
+	require.False(t, r4.Collection["speed"].LastSuccess.After(r5.Collection["speed"].LastSuccess))
+}
+
+// judgedNICFields mirrors nicErrorFields in components/ubnet/checker (kept in
+// sync by TestJudgedNICFieldsPassCollectorFilter there).
+var judgedNICFields = []string{
+	"rx_errors", "tx_errors", "rx_crc_errors", "rx_missed_errors", "rx_frame_errors",
+	"rx_fifo_errors", "rx_length_errors", "rx_over_errors", "mac_rx_fcs_err_pkt_num",
+	"mac_rx_sym_err_pkt_num", "mac_tx_err_all_pkt_num", "netdev_tx_timeout", "link_down_events_phy",
+}
+
+func TestKeepNICCounter(t *testing.T) {
+	t.Run("all 13 judged fields pass", func(t *testing.T) {
+		require.Len(t, judgedNICFields, 13)
+		for _, name := range judgedNICFields {
+			require.True(t, KeepNICCounter(name), name)
+		}
+	})
+	t.Run("traffic counters are rejected", func(t *testing.T) {
+		for _, name := range []string{"rx_bytes", "tx_packets", "rx_packets", "tx_bytes", "rx_unicast_packets", "tx_multicast_packets", "rx_jabbers", ""} {
+			require.False(t, KeepNICCounter(name), name)
+		}
+	})
+	t.Run("matching is case-insensitive", func(t *testing.T) {
+		require.True(t, KeepNICCounter("RX_CRC_ERRORS"))
+		require.True(t, KeepNICCounter("Link_Down_Events_Phy"))
+	})
+	t.Run("every substring is honoured", func(t *testing.T) {
+		for _, sub := range []string{"crc", "err", "drop", "pause", "pfc", "discard", "fifo", "miss", "timeout", "reset", "flap", "down"} {
+			require.True(t, KeepNICCounter("x_"+sub+"_y"), sub)
+		}
+	})
+}
+
+func TestEthtoolParseStatsOutputSatisfiesKeepNICCounter(t *testing.T) {
+	raw := []byte("NIC statistics:\n" +
+		"     rx_packets: 10\n     rx_bytes: 20\n     tx_packets: 30\n     tx_bytes: 40\n" +
+		"     rx_crc_errors: 3\n     rx_errors: 1\n     tx_errors: 2\n     rx_missed_errors: 0\n" +
+		"     rx_frame_errors: 0\n     rx_fifo_errors: 0\n     rx_length_errors: 0\n     rx_over_errors: 0\n" +
+		"     mac_rx_fcs_err_pkt_num: 0\n     mac_rx_sym_err_pkt_num: 0\n     mac_tx_err_all_pkt_num: 0\n" +
+		"     netdev_tx_timeout: 0\n     link_down_events_phy: 0\n     rx_pause: 5\n     tx_discards: 6\n" +
+		"     rx_out_of_buffer: 7\n     tx_pfc_packets: 8\n     rx_flap_count: 9\n     reset_count: 2\n")
+	parsed, err := ethtool.ParseStats(raw)
+	require.NoError(t, err)
+	require.NotEmpty(t, parsed)
+	for name := range parsed {
+		require.True(t, KeepNICCounter(name), name)
+	}
+	for _, name := range judgedNICFields {
+		require.Contains(t, parsed, name)
+	}
+}
+
+func TestCollectorNarrowsUnfilteredNICCounters(t *testing.T) {
+	m := &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}},
+		StatsCountersByKey: map[string]map[string]uint64{"0/1/0": {"crc_error_sum": 10, "core_mib_rxpkts": 999}}}
+	stats := &perNetdevStats{values: map[string]map[string]uint64{"ens0f0": {"rx_bytes": 100, "tx_packets": 200, "rx_crc_errors": 4, "rx_errors": 1}}}
+	sys := fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}
+	c := New(m, fakeHCCN{}, sys, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
+
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 4, "rx_errors": 1}, first.HostPorts[0].Counters)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 0, "rx_errors": 0}, first.HostPorts[0].CounterDelta)
+	// Port counters are never filtered.
+	require.Equal(t, uint64(999), first.Ports[0].Counters["core_mib_rxpkts"])
+
+	stats.values["ens0f0"] = map[string]uint64{"rx_bytes": 150, "tx_packets": 260, "rx_crc_errors": 9, "rx_errors": 1}
+	second, err := c.Collect(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 9, "rx_errors": 1}, second.HostPorts[0].Counters)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 5, "rx_errors": 0}, second.HostPorts[0].CounterDelta)
+
+	stats.values["ens0f0"] = map[string]uint64{"rx_bytes": 900, "tx_packets": 900, "rx_crc_errors": 12, "rx_errors": 2}
+	resampled, err := c.Resample(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 12, "rx_errors": 2}, resampled.HostPorts[0].Counters)
+	require.Equal(t, map[string]uint64{"rx_crc_errors": 3, "rx_errors": 1}, resampled.HostPorts[0].CounterDelta)
+}
+
+func TestResampleAdvancesTimeOnlyWhenAReadSucceeds(t *testing.T) {
+	m := &failingPortDCMI{Mock: &dcmi.Mock{IDs: []int{0}, PortsByID: map[int][]dcmi.PortInfo{0: {{Mode: 0, UDie: 1, Port: 0}}}, StatsByKey: map[string]dcmi.PortPktStats{"0/1/0": {CRCErrorSum: 1}}}}
+	stats := &mutableStats{values: map[string]uint64{"rx_crc_errors": 0}}
+	c := New(m, &countingHCCN{}, fakeSysfs{ports: []sysfs.Port{{Name: "hrn5_0", Netdev: "ens0f0"}}}, stats, &config.UbnetSpec{HRN5Count: 1}, 10)
+	first, err := c.Collect(context.Background())
+	require.NoError(t, err)
+
+	t.Run("every re-read fails keeps the snapshot time", func(t *testing.T) {
+		m.fail = true
+		stats.err = errors.New("ethtool failed")
+		got, err := c.Resample(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, first.Time, got.Time)
+	})
+	t.Run("only the host re-read succeeds advances the time", func(t *testing.T) {
+		m.fail = true
+		stats.err = nil
+		got, err := c.Resample(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Time.After(first.Time))
+	})
+	t.Run("only the port re-read succeeds advances the time", func(t *testing.T) {
+		m.fail = false
+		stats.err = errors.New("ethtool failed")
+		got, err := c.Resample(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Time.After(first.Time))
+	})
 }

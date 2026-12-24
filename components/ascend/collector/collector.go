@@ -233,6 +233,20 @@ func hasAnyFieldError(d DeviceSnapshot, fields ...string) bool {
 }
 func (c *Collector) collectDevice(ctx context.Context, id int) (DeviceSnapshot, *ECCDelta) {
 	d := DeviceSnapshot{ID: id}
+	// Utilization is read concurrently with the other per-device calls: it is
+	// report-only, so it must not add to the round's latency.
+	var util *dcmiUtil
+	var utilErr error
+	var utilWG sync.WaitGroup
+	utilWG.Add(1)
+	go func() {
+		defer utilWG.Done()
+		if v, err := c.dcmi.MultiUtil(id); err == nil {
+			util = &dcmiUtil{v.AIC, v.AIV, v.AICore, v.NPU}
+		} else {
+			utilErr = err
+		}
+	}()
 	if v, err := c.dcmi.Health(id); err == nil {
 		d.Health = v
 		d.HealthOK = true
@@ -282,6 +296,11 @@ func (c *Collector) collectDevice(ctx context.Context, id int) (DeviceSnapshot, 
 		}
 	} else {
 		d.Errors = append(d.Errors, FieldError{"fault_codes", err.Error()})
+	}
+	utilWG.Wait()
+	d.Utilization = util
+	if utilErr != nil {
+		d.Errors = append(d.Errors, FieldError{"utilization", utilErr.Error()})
 	}
 	return d, eccDelta
 }

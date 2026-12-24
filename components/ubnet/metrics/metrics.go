@@ -2,23 +2,107 @@ package metrics
 
 import (
 	"fmt"
+	"math"
+	"sync"
+
 	"github.com/scitix/sichek/components/ubnet/collector"
 	common "github.com/scitix/sichek/metrics"
 )
 
 const MetricPrefix = "sichek_ubnet"
 
+// finite maps NaN and ±Inf to 0. Every numeric value written to a gauge goes
+// through it so a corrupted reading can never poison a Prometheus scrape.
+func finite(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+// portSpeed is the last speed/lane width a slow sweep reported for one port.
+type portSpeed struct{ speedGbps, width int }
+
 type Metrics struct {
 	port, hrn5, nic, counters, collection *common.GaugeVecMetricExporter
+	// mu guards speed. The exporters have their own lock, the cache does not.
+	mu    sync.Mutex
+	speed map[collector.PortKey]portSpeed
 }
 
 func New() *Metrics {
-	return &Metrics{port: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"device", "udie", "port"}), hrn5: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"port"}), nic: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"port", "counter"}), counters: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"device", "udie", "port", "counter"}), collection: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"source"})}
+	return &Metrics{
+		port:       common.NewGaugeVecMetricExporter(MetricPrefix, []string{"device", "udie", "port"}),
+		hrn5:       common.NewGaugeVecMetricExporter(MetricPrefix, []string{"port"}),
+		nic:        common.NewGaugeVecMetricExporter(MetricPrefix, []string{"port", "counter"}),
+		counters:   common.NewGaugeVecMetricExporter(MetricPrefix, []string{"device", "udie", "port", "counter"}),
+		collection: common.NewGaugeVecMetricExporter(MetricPrefix, []string{"source"}),
+		speed:      map[collector.PortKey]portSpeed{},
+	}
 }
+
+// metricRef names one metric this package can emit together with the exporter
+// that owns it. Export resets every entry before writing a round's values, so
+// a port that disappeared never keeps a stale series. A new metric must be
+// added here; TestEveryExportedMetricIsListedForReset fails otherwise.
+type metricRef struct {
+	exporter *common.GaugeVecMetricExporter
+	name     string
+}
+
+func (m *Metrics) metricRefs() []metricRef {
+	return []metricRef{
+		{m.port, "port_up"},
+		{m.port, "port_speed_gbps"},
+		{m.port, "port_lane_width"},
+		{m.counters, "port_counter"},
+		{m.hrn5, "hrn5_up"},
+		{m.hrn5, "hrn5_rate_gbps"},
+		{m.nic, "nic_counter"},
+		{m.collection, "collection_success"},
+		{m.collection, "last_success_timestamp_seconds"},
+	}
+}
+
+// judgedNIC is the set of counters the ub_nic checker judges. They are
+// exported regardless of the error-class filter.
+var judgedNIC = func() map[string]bool {
+	out := make(map[string]bool, len(collector.JudgedNICFields))
+	for _, name := range collector.JudgedNICFields {
+		out[name] = true
+	}
+	return out
+}()
+
 func (m *Metrics) Export(s *collector.Snapshot) {
 	if s == nil {
 		return
 	}
+	for _, ref := range m.metricRefs() {
+		ref.exporter.ResetMetric(ref.name)
+	}
+
+	// Speed and lane width are only filled on slow rounds. Keep the last known
+	// value per port and re-emit it on every round in which the port is still
+	// present; a port that is gone is dropped, and one that never had a
+	// successful sweep gets no invented value.
+	m.mu.Lock()
+	next := make(map[collector.PortKey]portSpeed, len(s.Ports))
+	for _, p := range s.Ports {
+		cached := m.speed[p.Key]
+		if p.SpeedGbps > 0 {
+			cached.speedGbps = p.SpeedGbps
+		}
+		if p.Width > 0 {
+			cached.width = p.Width
+		}
+		if cached.speedGbps > 0 || cached.width > 0 {
+			next[p.Key] = cached
+		}
+	}
+	m.speed = next
+	m.mu.Unlock()
+
 	for _, p := range s.Ports {
 		labels := []string{fmt.Sprint(p.Key.Device), fmt.Sprint(p.Key.UDie), fmt.Sprint(p.Key.Port)}
 		up := 0.
@@ -26,14 +110,16 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 			up = 1
 		}
 		m.port.SetMetric("port_up", labels, up)
-		if p.SpeedGbps > 0 {
-			m.port.SetMetric("port_speed_gbps", labels, float64(p.SpeedGbps))
+		if sp := next[p.Key]; sp.speedGbps > 0 {
+			m.port.SetMetric("port_speed_gbps", labels, finite(float64(sp.speedGbps)))
 		}
-		if p.Width > 0 {
-			m.port.SetMetric("port_lane_width", labels, float64(p.Width))
+		if sp := next[p.Key]; sp.width > 0 {
+			m.port.SetMetric("port_lane_width", labels, finite(float64(sp.width)))
 		}
+		// Port counters are exported as collected: the error-class narrowing
+		// applies to NIC counters only.
 		for k, v := range p.Counters {
-			m.counters.SetMetric("port_counter", append(labels, k), float64(v))
+			m.counters.SetMetric("port_counter", append(labels, k), finite(float64(v)))
 		}
 	}
 	for _, p := range s.HostPorts {
@@ -42,8 +128,14 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 			up = 1
 		}
 		m.hrn5.SetMetric("hrn5_up", []string{p.Name}, up)
+		if p.RateGbps > 0 {
+			m.hrn5.SetMetric("hrn5_rate_gbps", []string{p.Name}, finite(float64(p.RateGbps)))
+		}
 		for k, v := range p.Counters {
-			m.nic.SetMetric("nic_counter", []string{p.Name, k}, float64(v))
+			if !judgedNIC[k] && !collector.KeepNICCounter(k) {
+				continue
+			}
+			m.nic.SetMetric("nic_counter", []string{p.Name, k}, finite(float64(v)))
 		}
 	}
 	for source, state := range s.Collection {
@@ -52,5 +144,11 @@ func (m *Metrics) Export(s *collector.Snapshot) {
 			v = 1
 		}
 		m.collection.SetMetric("collection_success", []string{source}, v)
+		// A source that failed or has never succeeded emits 0.
+		last := 0.0
+		if state.Success && !state.LastSuccess.IsZero() {
+			last = finite(float64(state.LastSuccess.Unix()))
+		}
+		m.collection.SetMetric("last_success_timestamp_seconds", []string{source}, last)
 	}
 }
