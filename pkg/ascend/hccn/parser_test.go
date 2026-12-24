@@ -19,7 +19,7 @@ IP Address | EID |
 }
 
 func TestParseSpeedAndToolErrors(t *testing.T) {
-	got, err := parseSpeed([]byte("NPU | UDie | Port | Speed | Cap | Width | Status |\n| 0 | 1 | 2 | 400 G | X4 | X4 | normal |"))
+	got, err := parseSpeed([]byte("NPU | UDie | Port | Speed | Cap | Width | Status |\n| 0 | 1 | 2 | 400 G | X4 | X4 | normal |"), 0, 1, 2)
 	require.NoError(t, err)
 	require.Equal(t, SpeedInfo{Device: 0, UDie: 1, Port: 2, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, got)
 	_, err = parseDevInfo([]byte("Other_Error: Please collect logs and contact Huawei engineers."), 0)
@@ -30,7 +30,24 @@ func TestParseSpeedAndToolErrors(t *testing.T) {
 
 func TestParseSpeedSkipsRenderedTableHeader(t *testing.T) {
 	data := []byte("+-----+------+------+-------+-----+-------+--------+\n| NPU | UDie | Port | Speed | Cap | Width | Status |\n+-----+------+------+-------+-----+-------+--------+\n| 0   | 1    | 0    | 400 G | X4  | X4    | normal |\n+-----+------+------+-------+-----+-------+--------+\n")
-	got, err := parseSpeed(data)
+	got, err := parseSpeed(data, 0, 1, 0)
 	require.NoError(t, err)
 	require.Equal(t, SpeedInfo{Device: 0, UDie: 1, Port: 0, SpeedGbps: 400, CapWidth: 4, Width: 4, Status: "normal"}, got)
+}
+
+func TestParseSpeedMatchesRequestedPortAmongMultipleRows(t *testing.T) {
+	data := []byte("+-----+------+------+-------+-----+-------+--------+\n| NPU | UDie | Port | Speed | Cap | Width | Status |\n+-----+------+------+-------+-----+-------+--------+\n| 0   | 0    | 1    | 200 G | X2  | X2    | normal |\n| 0   | 1    | 3    | 400 G | X4  | X8    | degraded |\n| 0   | 1    | 4    | 100 G | X1  | X4    | normal |\n+-----+------+------+-------+-----+-------+--------+\n")
+	got, err := parseSpeed(data, 0, 1, 3)
+	require.NoError(t, err)
+	require.Equal(t, SpeedInfo{Device: 0, UDie: 1, Port: 3, SpeedGbps: 400, CapWidth: 4, Width: 8, Status: "degraded"}, got)
+}
+
+func TestParseSpeedMismatchReturnsError(t *testing.T) {
+	data := []byte("| NPU | UDie | Port | Speed | Cap | Width | Status |\n| 0   | 1    | 0    | 400 G | X4  | X4    | normal |\n")
+	_, err := parseSpeed(data, 0, 1, 2)
+	require.Error(t, err)
+	_, err = parseSpeed(data, 1, 1, 0)
+	require.Error(t, err)
+	_, err = parseSpeed([]byte("Other_Error: Please collect logs and contact Huawei engineers."), 0, 0, 0)
+	require.Error(t, err)
 }

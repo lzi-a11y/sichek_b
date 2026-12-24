@@ -91,6 +91,64 @@ static int sichek_dcmi_port_stats(int id, uint32_t udie, uint32_t port, struct d
 static int sichek_dcmi_driver_health(unsigned int *v) { return REQUIRED(fn_driver_health) ? -8255 : fn_driver_health(v); }
 static int sichek_dcmi_version(char *v, unsigned int n) { return REQUIRED(fn_dcmi_version) ? -8255 : fn_dcmi_version(v, n); }
 static int sichek_dcmi_driver_version(char *v, unsigned int n) { return REQUIRED(fn_driver_version) ? -8255 : fn_driver_version(v, n); }
+#define SICHEK_PORT_STAT_COUNTERS 52
+static int sichek_fill_port_stats_counters(const struct dcmi_port_pkt_stats_info *v, unsigned long long *out, int n) {
+    if (n < SICHEK_PORT_STAT_COUNTERS) return -1;
+    int i = 0;
+    out[i++] = v->ub_glb_ipv4_pkt_cnt_rx;
+    out[i++] = v->ub_glb_ipv6_pkt_cnt_rx;
+    out[i++] = v->unic_ipv4_pkt_cnt_rx;
+    out[i++] = v->unic_ipv6_pkt_cnt_rx;
+    out[i++] = v->ub_clan_pkt_cnt_rx;
+    out[i++] = v->ub_umoc_ctph_cnt_rx;
+    out[i++] = v->ub_umoc_ntph_cnt_rx;
+    out[i++] = v->ub_mem_pkt_cnt_rx;
+    out[i++] = v->unknown_pkt_cnt_rx;
+    out[i++] = v->drop_ind_cnt_rx;
+    out[i++] = v->err_ind_cnt_rx;
+    out[i++] = v->to_host_pkt_cnt_rx;
+    out[i++] = v->to_imp_pkt_cnt_rx;
+    out[i++] = v->to_mar_pkt_cnt_rx;
+    out[i++] = v->to_link_pkt_cnt_rx;
+    out[i++] = v->to_noc_pkt_cnt_rx;
+    out[i++] = v->route_err_cnt_rx;
+    out[i++] = v->out_err_cnt_rx;
+    out[i++] = v->length_err_cnt_rx;
+    out[i++] = v->rx_busi_flit_num;
+    out[i++] = v->rx_send_ack_flit;
+    out[i++] = v->ub_glb_ipv4_pkt_cnt_tx;
+    out[i++] = v->ub_glb_ipv6_pkt_cnt_tx;
+    out[i++] = v->unic_ipv4_pkt_cnt_tx;
+    out[i++] = v->unic_ipv6_pkt_cnt_tx;
+    out[i++] = v->ub_clan_pkt_cnt_tx;
+    out[i++] = v->ub_umoc_ctph_cnt_tx;
+    out[i++] = v->ub_umoc_ntph_cnt_tx;
+    out[i++] = v->ub_mem_pkt_cnt_tx;
+    out[i++] = v->unknown_pkt_cnt_tx;
+    out[i++] = v->drop_ind_cnt_tx;
+    out[i++] = v->err_ind_cnt_tx;
+    out[i++] = v->lpbk_ind_cnt_tx;
+    out[i++] = v->out_err_cnt_tx;
+    out[i++] = v->length_err_cnt_tx;
+    out[i++] = v->tx_busi_flit_num;
+    out[i++] = v->tx_recv_ack_flit;
+    out[i++] = v->retry_req_sum;
+    out[i++] = v->retry_ack_sum;
+    out[i++] = v->crc_error_sum;
+    out[i++] = v->core_mib_rxpausepkts;
+    out[i++] = v->core_mib_txpausepkts;
+    out[i++] = v->core_mib_rxpfcpkts;
+    out[i++] = v->core_mib_txpfcpkts;
+    out[i++] = v->core_mib_rxbadpkts;
+    out[i++] = v->core_mib_txbadpkts;
+    out[i++] = v->core_mib_rxbadoctets;
+    out[i++] = v->core_mib_txbadoctets;
+    out[i++] = v->rxdma_icrc_err_cnt_queue_0;
+    out[i++] = v->rxdma_icrc_err_cnt_queue_1;
+    out[i++] = v->rxdma_icrc_err_cnt_queue_2;
+    out[i++] = v->rxdma_icrc_err_cnt_queue_3;
+    return i;
+}
 static size_t sichek_sizeof_ecc(void) { return sizeof(struct dcmi_ecc_info); }
 static size_t sichek_sizeof_hbm(void) { return sizeof(struct dcmi_hbm_info); }
 static size_t sichek_sizeof_port_stats(void) { return sizeof(struct dcmi_port_pkt_stats_info); }
@@ -98,11 +156,97 @@ static size_t sichek_sizeof_port_stats(void) { return sizeof(struct dcmi_port_pk
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
 	"unsafe"
 )
 
 type abiSizes struct{ ECC, HBM, PortStats uintptr }
+
+// portStatCounterNames lists every dcmi_port_pkt_stats_info counter field in
+// header order, between port_mode and reserved. It must mirror
+// sichek_fill_port_stats_counters in the C block above.
+var portStatCounterNames = []string{
+	"ub_glb_ipv4_pkt_cnt_rx",
+	"ub_glb_ipv6_pkt_cnt_rx",
+	"unic_ipv4_pkt_cnt_rx",
+	"unic_ipv6_pkt_cnt_rx",
+	"ub_clan_pkt_cnt_rx",
+	"ub_umoc_ctph_cnt_rx",
+	"ub_umoc_ntph_cnt_rx",
+	"ub_mem_pkt_cnt_rx",
+	"unknown_pkt_cnt_rx",
+	"drop_ind_cnt_rx",
+	"err_ind_cnt_rx",
+	"to_host_pkt_cnt_rx",
+	"to_imp_pkt_cnt_rx",
+	"to_mar_pkt_cnt_rx",
+	"to_link_pkt_cnt_rx",
+	"to_noc_pkt_cnt_rx",
+	"route_err_cnt_rx",
+	"out_err_cnt_rx",
+	"length_err_cnt_rx",
+	"rx_busi_flit_num",
+	"rx_send_ack_flit",
+	"ub_glb_ipv4_pkt_cnt_tx",
+	"ub_glb_ipv6_pkt_cnt_tx",
+	"unic_ipv4_pkt_cnt_tx",
+	"unic_ipv6_pkt_cnt_tx",
+	"ub_clan_pkt_cnt_tx",
+	"ub_umoc_ctph_cnt_tx",
+	"ub_umoc_ntph_cnt_tx",
+	"ub_mem_pkt_cnt_tx",
+	"unknown_pkt_cnt_tx",
+	"drop_ind_cnt_tx",
+	"err_ind_cnt_tx",
+	"lpbk_ind_cnt_tx",
+	"out_err_cnt_tx",
+	"length_err_cnt_tx",
+	"tx_busi_flit_num",
+	"tx_recv_ack_flit",
+	"retry_req_sum",
+	"retry_ack_sum",
+	"crc_error_sum",
+	"core_mib_rxpausepkts",
+	"core_mib_txpausepkts",
+	"core_mib_rxpfcpkts",
+	"core_mib_txpfcpkts",
+	"core_mib_rxbadpkts",
+	"core_mib_txbadpkts",
+	"core_mib_rxbadoctets",
+	"core_mib_txbadoctets",
+	"rxdma_icrc_err_cnt_queue_0",
+	"rxdma_icrc_err_cnt_queue_1",
+	"rxdma_icrc_err_cnt_queue_2",
+	"rxdma_icrc_err_cnt_queue_3",
+}
+
+func portStatCounterCount() int { return int(C.SICHEK_PORT_STAT_COUNTERS) }
+
+// decodePortStats extracts counter fields from the first 520 bytes of a
+// dcmi_port_pkt_stats_info image. The layout is little-endian on both amd64
+// and aarch64 targets.
+func decodePortStats(raw []byte) (PortPktStats, error) {
+	const statsSize = 520
+	if len(raw) < statsSize {
+		return PortPktStats{}, fmt.Errorf("port stats buffer too small: %d < %d", len(raw), statsSize)
+	}
+	counters := make(map[string]uint64, len(portStatCounterNames))
+	for i, name := range portStatCounterNames {
+		off := 8 + i*8
+		if off+8 > 424 {
+			return PortPktStats{}, fmt.Errorf("counter %s offset %d overlaps reserved", name, off)
+		}
+		counters[name] = binary.LittleEndian.Uint64(raw[off : off+8])
+	}
+	return PortPktStats{
+		Mode:               int(int32(binary.LittleEndian.Uint32(raw[0:4]))),
+		CRCErrorSum:        counters["crc_error_sum"],
+		CoreMIBRxPFCPkts:   counters["core_mib_rxpfcpkts"],
+		RXDMAICRCErrQueue0: counters["rxdma_icrc_err_cnt_queue_0"],
+		Counters:           counters,
+	}, nil
+}
 
 func currentABISizes() abiSizes {
 	return abiSizes{uintptr(C.sichek_sizeof_ecc()), uintptr(C.sichek_sizeof_hbm()), uintptr(C.sichek_sizeof_port_stats())}
@@ -120,17 +264,29 @@ func cStringBuffer(n int) (*C.char, []byte) {
 }
 
 func cInit() int { return int(C.sichek_dcmi_init()) }
+func decodeDeviceList(raw []int32, n, rc, max int) ([]int, int) {
+	if rc != 0 {
+		return nil, rc
+	}
+	if n < 0 || n > max || n > len(raw) {
+		return nil, -8001
+	}
+	out := make([]int, n)
+	for i := range out {
+		out[i] = int(raw[i])
+	}
+	return out, rc
+}
 func cDeviceList(max int) ([]int, int, int) {
 	ids := make([]C.int, max)
 	n := C.int(0)
 	rc := C.sichek_dcmi_device_list(&ids[0], &n, C.int(max))
-	out := make([]int, int(n))
-	if n >= 0 && int(n) <= len(ids) {
-		for i := range out {
-			out[i] = int(ids[i])
-		}
+	raw := make([]int32, len(ids))
+	for i := range ids {
+		raw[i] = int32(ids[i])
 	}
-	return out, int(n), int(rc)
+	idsOut, rcOut := decodeDeviceList(raw, int(n), int(rc), max)
+	return idsOut, int(n), rcOut
 }
 func cHealth(id int) (uint32, int) {
 	v := C.uint(0)
@@ -183,7 +339,7 @@ func cECC(id int) (ECCInfo, int) {
 func cMultiUtil(id int) (UtilizationInfo, int) {
 	v := C.struct_dcmi_multi_utilization_info{}
 	rc := C.sichek_dcmi_multi_util(C.int(id), &v)
-	return UtilizationInfo{}, int(rc)
+	return UtilizationInfo{AIC: uint32(v.aic_util), AIV: uint32(v.aiv_util), AICore: uint32(v.aicore_util), NPU: uint32(v.npu_util)}, int(rc)
 }
 func cBoot(id int) (uint32, int) {
 	v := C.int(0)
@@ -214,7 +370,30 @@ func cPortList(id int) ([]PortInfo, int, int) {
 func cPortStats(id, udie, port int) (PortPktStats, int) {
 	v := C.struct_dcmi_port_pkt_stats_info{}
 	rc := C.sichek_dcmi_port_stats(C.int(id), C.uint(udie), C.uint(port), &v)
-	return PortPktStats{Mode: int(v.port_mode), CRCErrorSum: uint64(v.crc_error_sum), CoreMIBRxPFCPkts: uint64(v.core_mib_rxpfcpkts), RXDMAICRCErrQueue0: uint64(v.rxdma_icrc_err_cnt_queue_0)}, int(rc)
+	if rc != 0 {
+		return PortPktStats{}, int(rc)
+	}
+	var vals [C.SICHEK_PORT_STAT_COUNTERS]C.ulonglong
+	n := C.sichek_fill_port_stats_counters(&v, &vals[0], C.int(len(vals)))
+	counters := make(map[string]uint64, len(portStatCounterNames))
+	if int(n) == len(portStatCounterNames) {
+		for i, name := range portStatCounterNames {
+			counters[name] = uint64(vals[i])
+		}
+	} else {
+		decoded, err := decodePortStats(unsafe.Slice((*byte)(unsafe.Pointer(&v)), int(unsafe.Sizeof(v))))
+		if err != nil {
+			return PortPktStats{}, -8001
+		}
+		counters = decoded.Counters
+	}
+	return PortPktStats{
+		Mode:               int(v.port_mode),
+		CRCErrorSum:        counters["crc_error_sum"],
+		CoreMIBRxPFCPkts:   counters["core_mib_rxpfcpkts"],
+		RXDMAICRCErrQueue0: counters["rxdma_icrc_err_cnt_queue_0"],
+		Counters:           counters,
+	}, int(rc)
 }
 func cDriverHealth() (uint32, int) {
 	v := C.uint(0)

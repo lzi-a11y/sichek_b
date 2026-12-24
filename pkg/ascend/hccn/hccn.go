@@ -69,7 +69,7 @@ func (r *ExecRunner) Speed(ctx context.Context, device, udie, port int) (SpeedIn
 	if err != nil {
 		return SpeedInfo{}, err
 	}
-	v, err := parseSpeed(out)
+	v, err := parseSpeed(out, device, udie, port)
 	if err != nil {
 		return SpeedInfo{}, err
 	}

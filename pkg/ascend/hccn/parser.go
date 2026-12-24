@@ -56,30 +56,35 @@ func parseDevInfo(data []byte, device int) ([]LinkInfo, error) {
 	}
 	return out, nil
 }
-func parseSpeed(data []byte) (SpeedInfo, error) {
+func parseSpeed(data []byte, device, udie, port int) (SpeedInfo, error) {
 	for _, line := range strings.Split(string(data), "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "|") {
 			continue
 		}
 		f := tableFields(line)
 		if len(f) < 7 {
 			continue
 		}
-		device, e1 := strconv.Atoi(f[0])
-		if e1 != nil {
+		rowDevice, e1 := strconv.Atoi(f[0])
+		rowUDie, e2 := strconv.Atoi(f[1])
+		rowPort, e3 := strconv.Atoi(f[2])
+		if e1 != nil || e2 != nil || e3 != nil {
+			// Header or malformed row: skip it and keep scanning.
 			continue
 		}
-		udie, e2 := strconv.Atoi(f[1])
-		port, e3 := strconv.Atoi(f[2])
+		if rowDevice != device || rowUDie != udie || rowPort != port {
+			continue
+		}
 		speed, e4 := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(f[3], "G")))
 		cap, e5 := parseWidth(f[4])
 		width, e6 := parseWidth(f[5])
-		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
+		if e4 != nil || e5 != nil || e6 != nil {
 			return SpeedInfo{}, fmt.Errorf("parse hccn speed row %q", line)
 		}
-		return SpeedInfo{Device: device, UDie: udie, Port: port, SpeedGbps: speed, CapWidth: cap, Width: width, Status: f[6]}, nil
+		return SpeedInfo{Device: rowDevice, UDie: rowUDie, Port: rowPort, SpeedGbps: speed, CapWidth: cap, Width: width, Status: f[6]}, nil
 	}
-	return SpeedInfo{}, fmt.Errorf("hccn speed table not found")
+	return SpeedInfo{}, fmt.Errorf("hccn speed row for device %d udie %d port %d not found", device, udie, port)
 }
 func parseWidth(s string) (int, error) {
 	s = strings.TrimSpace(strings.TrimPrefix(s, "X"))

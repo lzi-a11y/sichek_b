@@ -17,6 +17,8 @@ type Mock struct {
 	PortsByID             map[int][]PortInfo
 	ComponentVersionsByID map[int]string
 	StatsByKey            map[string]PortPktStats
+	StatsCountersByKey    map[string]map[string]uint64
+	MultiUtilByID         map[int]UtilizationInfo
 }
 
 func (m *Mock) Init() error                { return nil }
@@ -42,13 +44,20 @@ func (m *Mock) HBM(id int) (HBMInfo, error) {
 func (m *Mock) ECC(id int) (ECCInfo, error) {
 	return m.ECCByID[id], m.Errors[fmt.Sprintf("ecc:%d", id)]
 }
-func (m *Mock) MultiUtil(int) (UtilizationInfo, error) { return UtilizationInfo{}, nil }
-func (m *Mock) BootStatus(int) (uint32, error)         { return 16, nil }
+func (m *Mock) MultiUtil(id int) (UtilizationInfo, error) {
+	return m.MultiUtilByID[id], m.Errors[fmt.Sprintf("multi_util:%d", id)]
+}
+func (m *Mock) BootStatus(int) (uint32, error) { return 16, nil }
 func (m *Mock) PortList(id int) ([]PortInfo, error) {
 	return append([]PortInfo(nil), m.PortsByID[id]...), nil
 }
 func (m *Mock) PortPktStats(id, udie, port int) (PortPktStats, error) {
-	return m.StatsByKey[fmt.Sprintf("%d/%d/%d", id, udie, port)], nil
+	key := fmt.Sprintf("%d/%d/%d", id, udie, port)
+	stats := m.StatsByKey[key]
+	if counters, ok := m.StatsCountersByKey[key]; ok {
+		stats.Counters = counters
+	}
+	return stats, nil
 }
 func (m *Mock) DriverHealth() (uint32, error) { return 0, nil }
 func (m *Mock) Versions() (Versions, error)   { return Versions{}, nil }

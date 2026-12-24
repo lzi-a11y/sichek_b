@@ -67,11 +67,16 @@ type ECCInfo struct {
 	Enabled                                                                                              bool
 	SingleBit, DoubleBit, TotalSingleBit, TotalDoubleBit, SingleBitIsolatedPages, DoubleBitIsolatedPages uint32
 }
-type UtilizationInfo struct{ Raw [12]uint32 }
+type UtilizationInfo struct {
+	AIC, AIV, AICore, NPU uint32
+}
 type PortInfo struct{ Mode, UDie, Port int }
 type PortPktStats struct {
 	Mode                                              int
 	CRCErrorSum, CoreMIBRxPFCPkts, RXDMAICRCErrQueue0 uint64
+	// Counters holds every dcmi_port_pkt_stats_info counter field between
+	// port_mode and reserved, keyed by the exact header field name.
+	Counters map[string]uint64 `json:"counters,omitempty"`
 }
 type Versions struct{ DCMI, Driver string }
 
@@ -119,7 +124,7 @@ func (d *Dynamic) DeviceList() ([]int, error) {
 	if err := wrap("device_list", rc); err != nil {
 		return nil, err
 	}
-	if n < 0 || n > 256 {
+	if ids == nil {
 		return nil, fmt.Errorf("device_list returned invalid count %d", n)
 	}
 	return ids, nil
