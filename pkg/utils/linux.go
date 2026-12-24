@@ -183,6 +183,22 @@ func IsNvidiaGPUExist() bool {
 	return false
 }
 
+func IsAscendNPUExist() bool {
+	devRoot := os.Getenv("SICHEK_ASCEND_DEV_ROOT")
+	if devRoot == "" {
+		devRoot = "/dev"
+	}
+	if _, err := os.Stat(filepath.Join(devRoot, "davinci0")); err == nil {
+		return true
+	}
+	sysRoot := os.Getenv("SICHEK_ASCEND_SYSFS_ROOT")
+	if sysRoot == "" {
+		sysRoot = "/sys"
+	}
+	_, err := os.Stat(filepath.Join(sysRoot, "class/devdrv-class/davinci0"))
+	return err == nil
+}
+
 func IsInfinibandExist() bool {
 	const dir = "/sys/class/infiniband"
 	if _, err := os.Stat(dir); os.IsNotExist(err) {

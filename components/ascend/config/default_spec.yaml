@@ -1,0 +1,13 @@
+ascend:
+  Ascend950DT:
+    device_count: 8
+    driver_version: ">=25.1.rc3.2"
+    firmware_version: ">=9.2.0.105.200"
+    temperature: {}
+    power: {}
+    voltage: {}
+    hbm_ecc:
+      single_bit_delta_per_interval: 0
+    fault_code_overrides: {}
+  default:
+    device_count: 1
