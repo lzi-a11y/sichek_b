@@ -138,3 +138,34 @@ func TestECCDeltaBaselineGrowthAndReset(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, got.ECCDelta[0].Baseline)
 }
+
+func TestInventoryEmptyWithExpectedDevicesIsCollectionFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []int
+		want bool
+	}{
+		{"zero devices against spec 8", nil, false},
+		{"eight devices against spec 8", []int{0, 1, 2, 3, 4, 5, 6, 7}, true},
+		{"seven devices against spec 8", []int{0, 1, 2, 3, 4, 5, 6}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &dcmi.Mock{IDs: tc.ids, HealthByID: map[int]uint32{}}
+			got, err := New(m, fakeSysfs{count: 8}, &config.AscendSpec{DeviceCount: 8}).Collect(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.Collection["inventory"].Success)
+		})
+	}
+}
+
+func TestZeroDevicesEndToEndReportsCollectionFailedNotPass(t *testing.T) {
+	// DCMI enumerates nothing while sysfs shows all 8 cards: the snapshot must
+	// carry a failed inventory so collect turns Critical, and device_lost must
+	// not claim a dropped card.
+	m := &dcmi.Mock{IDs: nil}
+	got, err := New(m, fakeSysfs{count: 8}, &config.AscendSpec{DeviceCount: 8}).Collect(context.Background())
+	require.NoError(t, err)
+	require.False(t, got.Collection["inventory"].Success)
+	require.False(t, got.DeviceLostEvidence)
+	require.Contains(t, got.Collection["inventory"].Error, "0 of 8")
+}

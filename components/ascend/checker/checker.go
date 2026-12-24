@@ -33,7 +33,12 @@ func (c *deviceLostChecker) Check(_ context.Context, data any) (*common.CheckerR
 		expected = s.ExpectedCount
 	}
 	fewer := expected > 0 && s.DeviceCount < expected
-	sysfsFewer := c.sysfsCount != nil && c.sysfsCount(s) < expected
+	sysfsObserved := 0
+	sysfsFewer := false
+	if c.sysfsCount != nil {
+		sysfsObserved = c.sysfsCount(s)
+		sysfsFewer = sysfsObserved < expected
+	}
 	lost := s.DeviceLostEvidence || (fewer && sysfsFewer)
 	r := normal(c.Name(), "NPUDeviceLost")
 	if lost {
@@ -45,13 +50,20 @@ func (c *deviceLostChecker) Check(_ context.Context, data any) (*common.CheckerR
 		r.Device = "node"
 		return r, nil
 	}
-	if fewer && c.sysfsCount == nil {
+	// DCMI reports fewer devices than expected, but sysfs disagrees (or could
+	// not be read): the cards are present so this is a collection failure, not
+	// a dropped card. Never let the disagreement pass as healthy.
+	if fewer {
 		r.ErrorName = "NPUCollectionFailed"
 		r.Status = consts.StatusAbnormal
 		r.Level = consts.LevelCritical
 		r.Spec = strconv.Itoa(expected)
 		r.Curr = strconv.Itoa(s.DeviceCount)
-		r.Detail = fmt.Sprintf("DCMI reports %d of %d devices but sysfs could not be verified", s.DeviceCount, expected)
+		if c.sysfsCount == nil {
+			r.Detail = fmt.Sprintf("DCMI reports %d of %d devices but sysfs could not be verified", s.DeviceCount, expected)
+		} else {
+			r.Detail = fmt.Sprintf("DCMI reports %d of %d devices while sysfs shows %d; DCMI enumeration is unreliable", s.DeviceCount, expected, sysfsObserved)
+		}
 		r.Device = "node"
 	}
 	return r, nil

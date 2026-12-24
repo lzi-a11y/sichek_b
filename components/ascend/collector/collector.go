@@ -83,7 +83,11 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 		return out, nil
 	}
 	out.DeviceCount = len(ids)
-	out.Collection["inventory"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	if len(ids) == 0 && c.spec.DeviceCount > 0 {
+		out.Collection["inventory"] = CollectionState{Error: fmt.Sprintf("DCMI enumerated 0 of %d expected devices", c.spec.DeviceCount)}
+	} else {
+		out.Collection["inventory"] = CollectionState{Success: true, LastSuccess: time.Now()}
+	}
 	if len(ids) < c.spec.DeviceCount && c.sysfs != nil && c.sysfs.DavinciCount() < c.spec.DeviceCount {
 		out.DeviceLostEvidence = true
 	}
@@ -119,7 +123,9 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 
 // markCollection records the aggregate state of one DCMI call group. A group
 // only counts as failed when every enumerated device failed the call; a
-// single-card failure stays visible in DeviceSnapshot.Errors.
+// single-card failure stays visible in DeviceSnapshot.Errors. With zero
+// enumerated devices there is nothing to read, so the group stays successful;
+// the empty inventory is reported on the inventory entry instead.
 func markCollection(m map[string]CollectionState, source string, total, failed int, now time.Time) {
 	if total > 0 && failed >= total {
 		m[source] = CollectionState{Error: fmt.Sprintf("%s read failed on %d/%d devices", source, failed, total)}

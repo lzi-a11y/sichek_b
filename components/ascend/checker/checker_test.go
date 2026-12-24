@@ -35,12 +35,14 @@ func TestDeviceLostRequiresBothSourcesIsFatal(t *testing.T) {
 	require.Equal(t, "NPUDeviceLost", got.ErrorName)
 }
 
-func TestDeviceLostPassesWhenSysfsShowsAllCards(t *testing.T) {
+func TestDeviceLostReportsCollectionFailedWhenSysfsShowsAllCards(t *testing.T) {
 	checker := NewDeviceLostChecker(&config.AscendSpec{DeviceCount: 8}, func(*collector.Snapshot) int { return 8 })
 	got, err := checker.Check(context.Background(), &collector.Snapshot{DeviceCount: 0, ExpectedCount: 8})
 	require.NoError(t, err)
-	require.Equal(t, consts.StatusNormal, got.Status)
-	require.Equal(t, consts.LevelInfo, got.Level)
+	require.Equal(t, consts.StatusAbnormal, got.Status)
+	require.Equal(t, consts.LevelCritical, got.Level)
+	require.Equal(t, "NPUCollectionFailed", got.ErrorName)
+	require.Contains(t, got.Detail, "sysfs shows 8")
 }
 
 func TestDeviceLostUnverifiableIsCollectionFailedCritical(t *testing.T) {
