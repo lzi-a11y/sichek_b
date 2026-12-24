@@ -206,7 +206,7 @@ func cPortList(id int) ([]PortInfo, int, int) {
 	out := make([]PortInfo, 0, len(ports))
 	if rc == 0 {
 		for i := range ports {
-			out = append(out, PortInfo{Mode: int(ports[i].port_mode), Port: i})
+			out = append(out, PortInfo{Mode: int(ports[i].port_mode), UDie: int(ports[i].udie_id), Port: int(ports[i].port_id)})
 		}
 	}
 	return out, int(n), int(rc)

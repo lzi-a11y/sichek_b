@@ -44,7 +44,7 @@ func New(d dcmi.Interface, h hccn.Runner, s Sysfs, stats StatsReader, spec *conf
 	if stats == nil {
 		stats = ethtoolStats{}
 	}
-	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, slowEvery: 10}
+	return &Collector{dcmi: d, hccn: h, sysfs: s, stats: stats, spec: spec, previous: map[PortKey]map[string]uint64{}, slowEvery: 10, round: 9}
 }
 func (c *Collector) Collect(ctx context.Context) (*Snapshot, error) {
 	c.mu.Lock()
@@ -101,11 +101,11 @@ func (c *Collector) collectOnce(ctx context.Context) (*Snapshot, error) {
 				if p.Mode != 0 {
 					continue
 				}
-				stats, err := c.dcmi.PortPktStats(id, p.UDie, p.Port)
-				if err != nil {
-					continue
-				}
+				stats, statsErr := c.dcmi.PortPktStats(id, p.UDie, p.Port)
 				snap := PortSnapshot{Key: PortKey{id, p.UDie, p.Port}, Mode: p.Mode, Counters: map[string]uint64{"crc_error_sum": stats.CRCErrorSum, "core_mib_rxpfcpkts": stats.CoreMIBRxPFCPkts, "rxdma_icrc_err_cnt_queue_0": stats.RXDMAICRCErrQueue0}}
+				if statsErr != nil {
+					snap.Counters = map[string]uint64{}
+				}
 				for _, link := range dev.Ports {
 					if link.UDie == p.UDie && link.Port == p.Port {
 						snap.LinkStatus = link.LinkStatus

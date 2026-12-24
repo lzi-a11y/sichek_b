@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/scitix/sichek/cmd/command/spec"
 	"github.com/scitix/sichek/components/ascend"
 	"github.com/scitix/sichek/components/common"
 	"github.com/scitix/sichek/consts"

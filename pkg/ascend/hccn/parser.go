@@ -29,7 +29,11 @@ func parseDevInfo(data []byte, device int) ([]LinkInfo, error) {
 		if !header {
 			continue
 		}
-		if !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "+") {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "|") {
 			break
 		}
 		f := tableFields(line)
@@ -40,6 +44,9 @@ func parseDevInfo(data []byte, device int) ([]LinkInfo, error) {
 		port, e2 := strconv.Atoi(f[1])
 		speed, e3 := strconv.Atoi(f[2])
 		if e1 != nil || e2 != nil || e3 != nil {
+			if len(out) > 0 {
+				break
+			}
 			return nil, fmt.Errorf("parse hccn dev_info row %q", line)
 		}
 		out = append(out, LinkInfo{Device: device, UDie: udie, Port: port, SpeedAbilityGbps: speed, PortType: f[3], LinkStatus: f[4], MediaType: f[5]})

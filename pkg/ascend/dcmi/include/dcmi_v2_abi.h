@@ -34,7 +34,7 @@ struct dcmi_hbm_info {
     uint32_t bandwith_util_rate;
 };
 struct dcmi_ub_port_info { uint32_t udie_id; uint32_t port_id; };
-struct dcmi_port_info { uint32_t port_mode; uint8_t data[40]; };
+struct dcmi_port_info { int32_t udie_id; int32_t port_id; int32_t port_mode; int32_t reserved[8]; };
 struct dcmi_port_pkt_stats_info {
     uint32_t port_mode;
     uint8_t data0[316];
