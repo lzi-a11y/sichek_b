@@ -27,3 +27,58 @@ Ascend 输出的逐卡健康结果与现场 DCMI/npu-smi 健康状态一致。UB
 - 端口错误计数已采集，现场节点没有注入故障，未验证非零错误告警。
 - Pod 内没有加入长期运行配置，未进行一小时 daemon soak。
 - 完整 ARM64 deb、镜像和 Helm 部署仍属于集群推广阶段。
+
+---
+
+# 修复轮真机复验（2026-12-24，commit `9febcb0`）
+
+上面是 codex 首版（`9c38ca1`）的验收。本节是评审后 6 轮修复（失败路径、one-shot 二次采样、dcmi 绑定、指标、许可头）完成后的复验。
+
+节点：`hyperinstance-sjsbg-00008`（10.222.43.87），Huawei Cloud EulerOS 3.0，aarch64，kernel 6.6.0-72.0.0.76.r1893_127.hce3.aarch64，glibc 2.38，8× Ascend950DT，驱动/CANN 25.1.rc3.2，IMU 固件 9.2.0.105.200。
+
+构建：`GOOS=linux GOARCH=arm64 CGO_ENABLED=1 CC=aarch64-linux-gnu-gcc go build -buildvcs=false -o sichek-arm64 ./cmd`，67 MB，md5 `da554555709845a7bbdffd2e45401d36`，最高需要 GLIBC_2.34。
+
+执行方式：在宿主机上直接运行 `/tmp/sichek-test/sichek-arm64`（不在 Pod 内），配置隔离到 `/tmp/sichek-test/cfg`。节点上预装的生产 daemon（`sichek-ascend.service`，19091）全程未动。
+
+## one-shot
+
+| 命令 | 结果 | 观测 |
+|---|---|---|
+| `sichek ascend -c <隔离配置>` | PASS（rc=0，10 s） | 8/8 卡，health 全 0，boot=16，ECC 全 0，8 个 checker 全 PASS |
+| `sichek ubnet -c <隔离配置>` | PASS（rc=0，20 s） | 136/136 口 UP，136/136 ≥400 Gbps，hrn5 8/8 ACTIVE+LinkUp，7 个 checker 全 PASS |
+
+耗时与设计预算一致（ascend ≈10 s、ubnet ≈17–20 s，含 `one_shot_delta_window` 10 s 的二次采样）。`software` checker 在健康节点 PASS（驱动 25.1.rc3.2、固件 9.2.0.105.200 均不低于 spec 基线）。
+
+## 负例与配置开关
+
+| 场景 | 结果 |
+|---|---|
+| `-i software,hbm_ecc` | 输出只剩 6 个 checker，`ignored_checkers` 生效 |
+| spec 写 `driver_version: ">=25.1.rc3.2.B031"` | 节点仍 PASS；只打一条 `level=warning … checker=software` 的 spec 配置错误日志，不产生节点告警 |
+| spec 写 `device_count: 9`（DCMI 与 sysfs 都是 8） | `NPUDeviceLost` FATAL，进程 rc=255 |
+
+## daemon
+
+启动：`systemd-run --unit=sichek-test --collect --setenv=SICHEK_CONFIG_DIR=/tmp/sichek-test/cfg … daemon run -E ascend,ubnet -c <隔离配置> -s <隔离 spec> -p 19191 -f <隔离日志> -l info`
+
+- 日志无 warning / error / panic。单轮耗时：ascend 0.57 s，ubnet 8.3 s（含慢路径首轮）。
+- 指标族：ascend 18 个，ubnet 9 个，名字与设计稿 §10 一致。
+- 稳定后序列数：`device_count` 1、`health_code` 8、`temperature_celsius` 8、`hbm_ecc_errors` 32、`hbm_isolated_pages` 16、四个 `*_utilization_percent` 各 8、`last_success_timestamp_seconds` 5、`collection_success` 5；`port_up` 136、`port_speed_gbps` 136、`port_lane_width` 136、`port_counter` 7072（136×52）、`hrn5_up` 8、`hrn5_rate_gbps` 8、`nic_counter` 1368（8×171）、`collection_success` 6、`last_success_timestamp_seconds` 6。
+- 第二轮（慢路径轮之间）`port_speed_gbps` / `port_lane_width` 仍是 136 条：speed/lane 缓存生效，序列不再在两次慢路径之间消失。
+- `collection_success`：ascend 5 个源、ubnet 6 个源（`sysfs,ports,counters,link,speed,nic`）全部为 1。
+- snapshot：`issues` 为 null；8 卡 utilization 四项均读到（空闲节点值为 0）；136 口每口 52 个计数；8 个 hrn5 每口 171 个计数、`rate_gbps` 400。
+- 生产配置 `/var/sichek/config/*.yaml` 的 md5 启动前后均为 `df9a78b3fcd81eaf28cd8b6851312d50`。
+
+## 现场发现
+
+1. **第一次 daemon 启动漏了 `--setenv=SICHEK_CONFIG_DIR`，污染了生产配置目录。** 只传显式 `-c` / `-s` 并不能避免写入：`EnsureCfgFile` / `EnsureSpecFile` 的目标路径固定是 `/var/sichek/config/default_{user_config,spec}.yaml`，测试配置覆盖了生产 `default_user_config.yaml`，并新增了 `default_spec.yaml`。已用内容相同的 `ascend_user_config.yaml` 恢复（md5 核对一致）并删除 `default_spec.yaml`。只有把 `SICHEK_CONFIG_DIR` 写进 systemd 单元的命令行（`--setenv=` 或 `sh -c 'ENV=… cmd'`）才能隔离。
+2. **hrn5 网卡的错误类计数子集是每口 171 个**，不是设计稿按 `ens0f0` 记录的 50 个。健康节点上这 171 个全为 0，`ub_nic` 判定的 13 个字段每个口都有。
+3. **snapshot.json 从 128 KB 涨到 707 KB**（136 口 × 52 个端口计数 + 8 口 × 171 个网卡计数）。端口计数不裁剪是刻意的（设计稿 §10 的"20+6"是子集），但体积值得在推广前确认。
+4. 端口计数里 `crc_error_sum` 在 9 个口非零（绝对值，健康节点既有）；`ub_errors` 判增量，所以不告警，与设计稿基线一致。
+
+## 本轮未验证
+
+- 没有注入硬件故障。失败路径（掉卡、端口枚举失败、计数增长、采集失败）靠单测覆盖，本轮未在节点上触发。
+- 节点没有 `/etc/kubernetes/kubelet.conf`，K8s annotation 未验证。
+- 没有做长时间 soak，只观察了两轮。
+- 复验时 Task 5（指标）的规格审查仍在进行；若之后有改动，需要再复验一次。
